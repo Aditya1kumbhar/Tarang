@@ -28,6 +28,7 @@ from backend.config import (
     GEMINI_SYNTHESIS_BUDGET_SECONDS,
     NM_TO_M,
     NUGEN_API_KEY,
+    NUGEN_BASE_URL,
     NUGEN_MODEL_ID,
     NUGEN_SYNTHESIS_BUDGET_SECONDS,
 )
@@ -678,10 +679,18 @@ def _get_gemini_client() -> httpx.AsyncClient:
     global _GEMINI_CLIENT
     if _GEMINI_CLIENT is None or _GEMINI_CLIENT.is_closed:
         _GEMINI_CLIENT = httpx.AsyncClient(
-            timeout=httpx.Timeout(4.5, connect=2.0),
+            timeout=httpx.Timeout(GEMINI_SYNTHESIS_BUDGET_SECONDS, connect=6.0),
             limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
         )
     return _GEMINI_CLIENT
+
+
+def _response_preview(res: httpx.Response, limit: int = 200) -> str:
+    """Safely extract the first `limit` characters of an HTTP response body for warning logs."""
+    raw_text = getattr(res, "text", "")
+    if not isinstance(raw_text, str):
+        raw_text = "" if raw_text is None else str(raw_text)
+    return raw_text[:limit]
 
 
 def _verdict_guard_ok(text: str, risk_verdict: str) -> bool:
@@ -770,7 +779,7 @@ async def _call_nugen_synthesis(
 ) -> Optional[str]:
     """
     Synthesize marine advisory using Nugen Aligned Model Inference API.
-    POSTs OpenAI-compatible chat completion payload to https://api.nugen.in/api/v3/inference/chat/completions.
+    POSTs OpenAI-compatible chat completion payload to NUGEN_BASE_URL.
     Returns Optional[str], never raises.
     """
     if not NUGEN_API_KEY or not NUGEN_MODEL_ID:
@@ -800,7 +809,7 @@ async def _call_nugen_synthesis(
         ) as client:
             res = await asyncio.wait_for(
                 client.post(
-                    "https://api.nugen.in/api/v3/inference/chat/completions",
+                    NUGEN_BASE_URL,
                     headers=headers,
                     json=payload,
                 ),
@@ -832,15 +841,23 @@ async def _call_nugen_synthesis(
                                     "",
                                     text,
                                 )
-                                return text.strip() or None
+                                cleaned = text.strip()
+                                if cleaned:
+                                    state.synthesis_model = NUGEN_MODEL_ID
+                                    return cleaned
+                                return None
         else:
-            logger.info("Nugen inference returned status %s", res.status_code)
+            logger.warning(
+                "Nugen inference returned status %s: %s",
+                res.status_code,
+                _response_preview(res),
+            )
             return None
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, httpx.TimeoutException):
         logger.warning("Nugen synthesis timed out after %.1fs", max_synthesis_budget)
         return None
     except Exception as err:
-        logger.debug("Nugen synthesis error: %s", err)
+        logger.warning("Nugen synthesis error: %s", err)
         return None
 
     return None
@@ -868,11 +885,12 @@ async def _call_gemini_synthesis(
 
     system_instruction, user_prompt = _build_synthesis_prompts(state, evidence)
 
-    # Cascade restricted to at most 2 models
-    models_to_try = [
-        "gemini-3-flash-preview",
-        "gemini-flash-latest",
-    ][:2]
+    # Deduplicated cascade restricted to at most 2 attempts
+    models_to_try = list(
+        dict.fromkeys(
+            m for m in [GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-3-flash-preview"] if m
+        )
+    )[:2]
 
     payload = {
         "contents": [
@@ -887,6 +905,10 @@ async def _call_gemini_synthesis(
             "thinkingConfig": {"thinkingBudget": 0},
         }
     }
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
 
     client = _get_gemini_client()
     synthesis_start = time.perf_counter()
@@ -898,13 +920,13 @@ async def _call_gemini_synthesis(
             logger.warning("Synthesis budget (%.1fs) spent; stopping model cascade.", max_synthesis_budget)
             break
 
-        per_model_timeout = min(14.0, time_remaining)
+        per_model_timeout = time_remaining
         state.models_attempted.append(model)
 
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             res = await asyncio.wait_for(
-                client.post(url, json=payload),
+                client.post(url, headers=headers, json=payload, timeout=per_model_timeout),
                 timeout=per_model_timeout,
             )
             # If 400 and thinkingConfig was passed, retry once without thinkingConfig for older models
@@ -918,7 +940,7 @@ async def _call_gemini_synthesis(
                     }
                 }
                 res = await asyncio.wait_for(
-                    client.post(url, json=fallback_payload),
+                    client.post(url, headers=headers, json=fallback_payload, timeout=rem_timeout),
                     timeout=rem_timeout,
                 )
 
@@ -940,21 +962,34 @@ async def _call_gemini_synthesis(
                             # Anti-vibe hygiene: strictly strip em dashes and any unicode emojis
                             text = text.replace("—", " - ").replace("–", " - ")
                             text = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55]", "", text)
-                            _GEMINI_COOLDOWN_UNTIL = 0.0  # Reset cooldown on verified success
-                            state.synthesis_mode = "gemini"
-                            return text.strip()
+                            cleaned = text.strip()
+                            if cleaned:
+                                _GEMINI_COOLDOWN_UNTIL = 0.0  # Reset cooldown on verified success
+                                state.synthesis_mode = "gemini"
+                                state.synthesis_model = model
+                                return cleaned
+                logger.warning("Gemini model %s returned HTTP 200 with empty candidate text.", model)
             elif res.status_code == 429:
-                logger.warning("Gemini API key daily quota exhausted (HTTP 429); engaging 120s synthesis circuit breaker.")
+                logger.warning(
+                    "Gemini model %s returned HTTP 429 (quota exhausted); engaging 120s synthesis circuit breaker: %s",
+                    model,
+                    _response_preview(res),
+                )
                 _GEMINI_COOLDOWN_UNTIL = time.time() + 120.0
                 break
-            elif res.status_code in (404, 500, 503):
-                logger.info("Gemini model %s returned %s, attempting next fallback model...", model, res.status_code)
+            else:
+                logger.warning(
+                    "Gemini model %s returned status %s: %s",
+                    model,
+                    res.status_code,
+                    _response_preview(res),
+                )
                 continue
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, httpx.TimeoutException):
             logger.warning("Gemini model %s timed out after %.1fs", model, per_model_timeout)
             continue
         except Exception as err:
-            logger.debug("Gemini model %s attempt error: %s", model, err)
+            logger.warning("Gemini model %s attempt error: %s", model, err)
             continue
 
     state.synthesis_mode = "template_fallback"
@@ -1234,12 +1269,15 @@ async def synthesize_response(state: OrchestratorState) -> None:
             if nugen_text and _verdict_guard_ok(nugen_text, state.risk_verdict):
                 state.recommendation = nugen_text
                 state.synthesis_mode = "nugen"
+                if not state.synthesis_model:
+                    state.synthesis_model = NUGEN_MODEL_ID
                 nugen_used = True
             elif nugen_text:
                 logger.warning(
                     "SYNTHESIS_VERDICT_GUARD rejected Nugen text (verdict mismatch vs %s); falling back to secondary provider.",
                     state.risk_verdict,
                 )
+                state.synthesis_model = None
             else:
                 logger.info("Nugen synthesis returned None; falling back to secondary provider.")
         except asyncio.TimeoutError:
@@ -1247,8 +1285,10 @@ async def synthesize_response(state: OrchestratorState) -> None:
                 "Nugen synthesis timed out past %ss budget; falling back to secondary provider.",
                 NUGEN_SYNTHESIS_BUDGET_SECONDS,
             )
+            state.synthesis_model = None
         except Exception as e:
             logger.warning("Nugen synthesis bypassed (%s); falling back to secondary provider.", e)
+            state.synthesis_model = None
 
     gemini_used = False
     if not nugen_used:
@@ -1261,6 +1301,8 @@ async def synthesize_response(state: OrchestratorState) -> None:
                 if gemini_text and _verdict_guard_ok(gemini_text, state.risk_verdict):
                     state.recommendation = gemini_text
                     state.synthesis_mode = "gemini"
+                    if not state.synthesis_model:
+                        state.synthesis_model = GEMINI_MODEL
                     gemini_used = True
                 elif gemini_text:
                     logger.warning(
@@ -1268,20 +1310,25 @@ async def synthesize_response(state: OrchestratorState) -> None:
                         state.risk_verdict,
                     )
                     state.synthesis_mode = "template_fallback"
+                    state.synthesis_model = None
                 else:
                     logger.info("Gemini synthesis returned None; using template synthesis.")
                     state.synthesis_mode = "template_fallback"
+                    state.synthesis_model = None
             except asyncio.TimeoutError:
                 logger.warning(
                     "Gemini synthesis timed out past %ss budget; using template synthesis.",
                     GEMINI_SYNTHESIS_BUDGET_SECONDS,
                 )
                 state.synthesis_mode = "template_fallback"
+                state.synthesis_model = None
             except Exception as e:
                 logger.warning("Google Gemini synthesis bypassed (%s); using template synthesis.", e)
                 state.synthesis_mode = "template_fallback"
+                state.synthesis_model = None
         else:
             state.synthesis_mode = "template_fallback"
+            state.synthesis_model = None
 
     # 4. Build GeoJSON Map Payload
     features = []
@@ -1359,13 +1406,13 @@ async def synthesize_response(state: OrchestratorState) -> None:
     synth_summary = f"Generated {len(evidence)} evidence points and {len(features)} map features in language '{lang}'."
 
     if nugen_used:
-        synth_model = NUGEN_MODEL_ID
+        synth_model = state.synthesis_model or NUGEN_MODEL_ID
         synth_citations = ["Nugen Inference API", "ORCA Marine Reasoning Engine"]
-        synth_summary = f"Synthesized via Nugen aligned model ({NUGEN_MODEL_ID}) in language '{lang}' with {len(evidence)} evidence points."
+        synth_summary = f"Synthesized via Nugen aligned model ({synth_model}) in language '{lang}' with {len(evidence)} evidence points."
     elif gemini_used:
-        synth_model = GEMINI_MODEL
+        synth_model = state.synthesis_model or GEMINI_MODEL
         synth_citations = ["Google Gemini API", "ORCA Marine Reasoning Engine"]
-        synth_summary = f"Synthesized via Google Gemini ({GEMINI_MODEL}) in language '{lang}' with {len(evidence)} evidence points."
+        synth_summary = f"Synthesized via Google Gemini ({synth_model}) in language '{lang}' with {len(evidence)} evidence points."
 
     t_latency = (time.perf_counter() - t_start) * 1000.0
     state.agent_traces.append(
@@ -1471,12 +1518,13 @@ async def run_orchestrator(request: ChatRequest) -> ChatResponse:
 
     total_ms = (time.perf_counter() - t_total_start) * 1000.0
     logger.info(
-        "CHAT_TIMING: harbour=%s data_stage_ms=%.1f synthesis_ms=%.1f models_attempted=%s synthesis_mode=%s total_ms=%.1f",
+        "CHAT_TIMING: harbour=%s data_stage_ms=%.1f synthesis_ms=%.1f models_attempted=%s synthesis_mode=%s synthesis_model=%s total_ms=%.1f",
         state.harbour.id,
         data_stage_ms,
         synthesis_ms,
         state.models_attempted,
         state.synthesis_mode or "template_fallback",
+        state.synthesis_model,
         total_ms,
     )
 

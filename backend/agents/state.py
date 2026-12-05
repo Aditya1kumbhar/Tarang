@@ -72,5 +72,6 @@ class OrchestratorState(BaseModel):
         default_factory=lambda: {"type": "FeatureCollection", "features": []}
     )
     synthesis_mode: Optional[str] = None  # 'nugen', 'gemini' or 'template_fallback'
+    synthesis_model: Optional[str] = None
     evidence_gaps: List[str] = Field(default_factory=list)
     models_attempted: List[str] = Field(default_factory=list)

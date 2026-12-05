@@ -82,6 +82,7 @@ from backend.tools.weather_marine_tool import (
 )
 
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("orca_api")
 
 @asynccontextmanager

@@ -246,7 +246,8 @@ def test_chat_cold_cache_with_upstreams_hanging():
         raise asyncio.TimeoutError("Upstream timeout simulated")
 
     t_start = time.perf_counter()
-    with patch("httpx.AsyncClient.get", side_effect=mock_hanging_get):
+    with patch("httpx.AsyncClient.get", side_effect=mock_hanging_get), \
+         patch("httpx.AsyncClient.post", side_effect=mock_hanging_get):
         payload = {
             "message": "Cold-cache hang test: What are the tide and sea conditions near Veraval harbour?",
             "harbour_id": "veraval",
@@ -391,7 +392,8 @@ def test_chat_warm_cache_with_upstreams_down():
     marine_cache.set_entry(warm_entry)
 
     # Mock upstreams down (raising connection errors)
-    with patch("httpx.AsyncClient.get", side_effect=RuntimeError("Upstream unreachable")):
+    with patch("httpx.AsyncClient.get", side_effect=RuntimeError("Upstream unreachable")), \
+         patch("httpx.AsyncClient.post", side_effect=RuntimeError("Upstream unreachable")):
         t_start = time.perf_counter()
         payload = {
             "message": "Where is the nearest Potential Fishing Zone (PFZ) today?",
@@ -434,7 +436,9 @@ def test_chat_gemini_hang_falls_back_to_template_within_deadline():
         raise asyncio.TimeoutError("Gemini synthesis timed out")
 
     t_start = time.perf_counter()
-    with patch("backend.agents.orchestrator._get_gemini_client") as mock_get_client:
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", ""), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", ""), \
+         patch("backend.agents.orchestrator._get_gemini_client") as mock_get_client:
         mock_client_instance = AsyncMock()
         mock_client_instance.post.side_effect = mock_gemini_hang
         mock_get_client.return_value = mock_client_instance
