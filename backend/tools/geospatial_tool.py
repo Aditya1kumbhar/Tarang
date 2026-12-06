@@ -16,7 +16,7 @@ import networkx as nx
 import numpy as np
 import pyproj
 from shapely.geometry import LineString, Point, shape
-import shapely
+from shapely.ops import nearest_points
 
 from backend.config import (
     GEOFENCE_CRITICAL_NM,
@@ -74,6 +74,28 @@ def calculate_distance_and_bearing(
     return round(dist_km, 3), round(dist_nm, 3), round(norm_azimuth, 1), CARDINAL_16[idx]
 
 
+@functools.lru_cache(maxsize=1)
+def _get_imbl_geometries() -> Tuple[Tuple[str, Any], ...]:
+    return tuple(
+        (
+            feat.get("properties", {}).get("name", "International Maritime Boundary Line"),
+            shape(feat["geometry"]),
+        )
+        for feat in load_imbl_features()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _get_mpa_geometries() -> Tuple[Tuple[str, Any], ...]:
+    return tuple(
+        (
+            feat.get("properties", {}).get("name", "Marine Protected Area"),
+            shape(feat["geometry"]),
+        )
+        for feat in load_mpa_features()
+    )
+
+
 def check_geofence(
     lon: float,
     lat: float,
@@ -82,24 +104,14 @@ def check_geofence(
 ) -> GeofenceAssessment:
     """
     Evaluates vessel / point proximity against all IMBL and MPA boundaries.
-    Uses Azimuthal Equidistant projection to measure true metric distance on WGS84.
+    Uses cached Shapely geometries and WGS84 ellipsoidal geodesic distances.
     If origin coordinates are provided, also detects if the transit path crosses
     the International Maritime Boundary Line into foreign territorial waters.
     """
-    imbl_features = load_imbl_features()
-    mpa_features = load_mpa_features()
+    imbl_geoms = _get_imbl_geometries()
+    mpa_geoms = _get_mpa_geometries()
 
     pt_geo = Point(lon, lat)
-
-    # Local Azimuthal Equidistant projection centered on (lon, lat)
-    proj_aeqd = pyproj.Proj(proj="aeqd", lat_0=lat, lon_0=lon, datum="WGS84")
-    transformer = pyproj.Transformer.from_proj("epsg:4326", proj_aeqd, always_xy=True)
-
-    def _project_coords(coords: np.ndarray) -> np.ndarray:
-        x, y = transformer.transform(coords[:, 0], coords[:, 1])
-        return np.column_stack([x, y])
-
-    pt_origin = Point(0, 0)
 
     closest_boundary_name: Optional[str] = None
     closest_boundary_type: Optional[BoundaryType] = None
@@ -113,11 +125,10 @@ def check_geofence(
     crossing_dist_nm: float = 0.0
     if origin_lon is not None and origin_lat is not None:
         transit_line = LineString([(origin_lon, origin_lat), (lon, lat)])
-        for feat in imbl_features:
-            line_geom = shape(feat["geometry"])
+        for name, line_geom in imbl_geoms:
             if transit_line.intersects(line_geom):
                 route_crossed_imbl = True
-                crossed_boundary_name = feat.get("properties", {}).get("name", "International Maritime Boundary Line")
+                crossed_boundary_name = name
                 inter = transit_line.intersection(line_geom)
                 if not inter.is_empty:
                     inter_pt = inter if isinstance(inter, Point) else list(inter.geoms)[0]
@@ -127,11 +138,7 @@ def check_geofence(
                 break
 
     # 1. Check Marine Protected Areas (MPAs)
-    for feat in mpa_features:
-        poly_geom = shape(feat["geometry"])
-        prop = feat.get("properties", {})
-        name = prop.get("name", "Marine Protected Area")
-
+    for name, poly_geom in mpa_geoms:
         if poly_geom.contains(pt_geo):
             inside_mpa = True
             inside_mpa_name = name
@@ -140,25 +147,22 @@ def check_geofence(
             closest_boundary_type = BoundaryType.MPA
             break
 
-        proj_geom = shapely.transform(poly_geom, _project_coords)
-        d_m = pt_origin.distance(proj_geom)
+        _, nearest_pt = nearest_points(pt_geo, poly_geom)
+        d_m = GEOD_WGS84.inv(lon, lat, nearest_pt.x, nearest_pt.y)[2]
         if d_m < min_dist_m:
             min_dist_m = d_m
             closest_boundary_name = name
             closest_boundary_type = BoundaryType.MPA
 
     # 2. Check International Maritime Boundary Lines (IMBL)
-    for feat in imbl_features:
-        line_geom = shape(feat["geometry"])
-        prop = feat.get("properties", {})
-        name = prop.get("name", "International Maritime Boundary Line")
-
-        proj_geom = shapely.transform(line_geom, _project_coords)
-        d_m = pt_origin.distance(proj_geom)
-        if d_m < min_dist_m:
-            min_dist_m = d_m
-            closest_boundary_name = name
-            closest_boundary_type = BoundaryType.IMBL
+    if not inside_mpa:
+        for name, line_geom in imbl_geoms:
+            _, nearest_pt = nearest_points(pt_geo, line_geom)
+            d_m = GEOD_WGS84.inv(lon, lat, nearest_pt.x, nearest_pt.y)[2]
+            if d_m < min_dist_m:
+                min_dist_m = d_m
+                closest_boundary_name = name
+                closest_boundary_type = BoundaryType.IMBL
 
     min_dist_km = min_dist_m / 1000.0
     min_dist_nm = min_dist_m / NM_TO_M
@@ -220,8 +224,7 @@ def check_geofence(
             "boundary_name": closest_boundary_name,
         },
         reasoning_trace=(
-            f"Projected query point to WGS84 Azimuthal Equidistant coordinate space. "
-            f"Measured minimum Euclidean distance to all IMBL segments and MPA polygons. "
+            f"Evaluated WGS84 geodesic distance to all cached IMBL segments and MPA polygons. "
             f"Closest feature: {closest_boundary_name} ({min_dist_nm:.2f} NM). "
             f"Alert status: {alert_level}."
         ),
@@ -254,11 +257,8 @@ def compute_safe_route(
     Constructs an A* wave-aware maritime navigation route between harbour and destination.
     Strictly avoids crossing IMBL lines or entering MPA restricted polygons.
     """
-    imbl_features = load_imbl_features()
-    mpa_features = load_mpa_features()
-
-    imbl_geoms = [shape(f["geometry"]) for f in imbl_features]
-    mpa_geoms = [shape(f["geometry"]) for f in mpa_features]
+    imbl_geoms = [geom for _, geom in _get_imbl_geometries()]
+    mpa_geoms = [geom for _, geom in _get_mpa_geometries()]
 
     # Pre-check destination safety
     dest_assessment = check_geofence(target_lon, target_lat)

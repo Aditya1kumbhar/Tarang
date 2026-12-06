@@ -240,64 +240,17 @@ def merge_sst_and_chl(
     return merged
 
 
-async def compute_pfz_zones(
-    harbour_id: str = "rameswaram",
-    max_candidates: int = 3,
-    custom_points: Optional[List[Dict[str, Any]]] = None,
-    client: Optional[httpx.AsyncClient] = None,
+def _build_pfz_report_sync(
+    harbour: HarbourInfo,
+    harbour_id: str,
+    max_candidates: int,
+    grid_points: List[Dict[str, Any]],
+    dataset_name: str,
+    data_mode: str,
+    satellite_timestamp: Optional[str],
+    is_custom: bool,
 ) -> PFZReport:
-    """
-    Identifies and ranks Potential Fishing Zones relative to a harbour.
-    Builds PFZ candidate grid from live NOAA CoastWatch satellite data (CRW SST + VIIRS Chl-a) via ERDDAP.
-    On ANY fetch or parse failure, gracefully falls back to the bundled offline snapshot.
-    """
-    harbours = load_harbours_dict()
-    harbour = harbours.get(harbour_id)
-    if not harbour:
-        harbour = harbours["rameswaram"]
-
-    is_satellite = False
-    satellite_timestamp: Optional[str] = None
-    data_mode = "LIVE_SATELLITE"
-
-    if custom_points is not None:
-        grid_points = custom_points
-        dataset_name = "Custom Injected Oceanic Grid Test Fixture"
-        data_mode = "LIVE"
-    else:
-        try:
-            sst_grid, chl_grid = await asyncio.wait_for(
-                asyncio.gather(
-                    fetch_sst_grid(harbour.lat, harbour.lon, box_deg=1.5, client=client, timeout=10.0),
-                    fetch_chl_grid(harbour.lat, harbour.lon, box_deg=1.5, client=client, timeout=10.0),
-                ),
-                timeout=20.0,
-            )
-
-            if not sst_grid or not chl_grid:
-                raise ValueError("Received empty satellite grid from ERDDAP")
-
-            grid_points = merge_sst_and_chl(sst_grid, chl_grid, max_dist_deg=0.15)
-            if not grid_points:
-                raise ValueError("No viable PFZ points after merging SST and Chlorophyll within 0.15 deg")
-
-            is_satellite = True
-            dataset_name = "NOAA CoastWatch ERDDAP (CRW SST + VIIRS Chl-a)"
-            data_mode = "LIVE_SATELLITE"
-            satellite_timestamp = getattr(sst_grid, "timestamp", None) or getattr(chl_grid, "timestamp", None)
-        except Exception as e:
-            logger.warning(
-                "Satellite ERDDAP PFZ calculation failed (%s); falling back to bundled static snapshot for %s",
-                e,
-                harbour_id,
-            )
-            grid_data = load_ocean_grid()
-            grid_points = grid_data.get("points", [])
-            # Always override any legacy static label with the exact required string
-            dataset_name = "Bundled offline snapshot (static)"
-            data_mode = "FALLBACK_SNAPSHOT"
-            satellite_timestamp = None
-
+    """Synchronous CPU-bound PFZ scoring and geofence quarantine (runs off event loop)."""
     candidates: List[PFZCandidate] = []
 
     for idx, pt in enumerate(grid_points):
@@ -366,12 +319,12 @@ async def compute_pfz_zones(
         else:
             evidence_entry = EvidenceLedgerEntry(
                 parameter_name="Biophysical PFZ & Thermal Front",
-                source_sensor="Bundled offline snapshot (static)" if custom_points is None else "Custom Test Fixture",
-                platform_mission="Bundled Indian Ocean Baseline Grid" if custom_points is None else "Test Platform",
+                source_sensor="Bundled offline snapshot (static)" if not is_custom else "Custom Test Fixture",
+                platform_mission="Bundled Indian Ocean Baseline Grid" if not is_custom else "Test Platform",
                 timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 spatial_resolution="Climatological baseline grid",
                 confidence_tier=conf_tier,
-                data_mode="FALLBACK_SNAPSHOT" if custom_points is None else "LIVE",
+                data_mode="FALLBACK_SNAPSHOT" if not is_custom else "LIVE",
                 freshness_age_minutes=120.0,
                 station_id=f"PFZ-{zone_id.upper()}",
                 anomaly_note="NOAA ERDDAP live satellite unreachable; fell back to bundled offline static snapshot.",
@@ -444,6 +397,87 @@ async def compute_pfz_zones(
         provenance=provenance,
         data_mode=data_mode,
         satellite_timestamp=satellite_timestamp,
+    )
+
+
+async def compute_pfz_zones(
+    harbour_id: str = "rameswaram",
+    max_candidates: int = 3,
+    custom_points: Optional[List[Dict[str, Any]]] = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> PFZReport:
+    """
+    Identifies and ranks Potential Fishing Zones relative to a harbour.
+    Builds PFZ candidate grid from live NOAA CoastWatch satellite data (CRW SST + VIIRS Chl-a) via ERDDAP.
+    On ANY fetch or parse failure, gracefully falls back to the bundled offline snapshot.
+    """
+    harbours = load_harbours_dict()
+    harbour = harbours.get(harbour_id)
+    if not harbour:
+        harbour = harbours["rameswaram"]
+
+    satellite_timestamp: Optional[str] = None
+    data_mode = "LIVE_SATELLITE"
+
+    if custom_points is not None:
+        grid_points = custom_points
+        dataset_name = "Custom Injected Oceanic Grid Test Fixture"
+        data_mode = "LIVE"
+    else:
+        try:
+            if client is None:
+                async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as erddap_client:
+                    sst_grid, chl_grid = await asyncio.wait_for(
+                        asyncio.gather(
+                            fetch_sst_grid(harbour.lat, harbour.lon, box_deg=1.5, client=erddap_client, timeout=10.0),
+                            fetch_chl_grid(harbour.lat, harbour.lon, box_deg=1.5, client=erddap_client, timeout=10.0),
+                        ),
+                        timeout=20.0,
+                    )
+            else:
+                sst_grid, chl_grid = await asyncio.wait_for(
+                    asyncio.gather(
+                        fetch_sst_grid(harbour.lat, harbour.lon, box_deg=1.5, client=client, timeout=10.0),
+                        fetch_chl_grid(harbour.lat, harbour.lon, box_deg=1.5, client=client, timeout=10.0),
+                    ),
+                    timeout=20.0,
+                )
+
+            if not sst_grid or not chl_grid:
+                raise ValueError("Received empty satellite grid from ERDDAP")
+
+            grid_points = await asyncio.to_thread(
+                merge_sst_and_chl, sst_grid, chl_grid, 0.15
+            )
+            if not grid_points:
+                raise ValueError("No viable PFZ points after merging SST and Chlorophyll within 0.15 deg")
+
+            dataset_name = "NOAA CoastWatch ERDDAP (CRW SST + VIIRS Chl-a)"
+            data_mode = "LIVE_SATELLITE"
+            satellite_timestamp = getattr(sst_grid, "timestamp", None) or getattr(chl_grid, "timestamp", None)
+        except Exception as e:
+            logger.warning(
+                "Satellite ERDDAP PFZ calculation failed (%s); falling back to bundled static snapshot for %s",
+                e,
+                harbour_id,
+            )
+            grid_data = load_ocean_grid()
+            grid_points = grid_data.get("points", [])
+            # Always override any legacy static label with the exact required string
+            dataset_name = "Bundled offline snapshot (static)"
+            data_mode = "FALLBACK_SNAPSHOT"
+            satellite_timestamp = None
+
+    return await asyncio.to_thread(
+        _build_pfz_report_sync,
+        harbour,
+        harbour_id,
+        max_candidates,
+        grid_points,
+        dataset_name,
+        data_mode,
+        satellite_timestamp,
+        custom_points is not None,
     )
 
 

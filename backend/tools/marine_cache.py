@@ -195,21 +195,6 @@ class MarineDataCache:
         or creates a labeled fallback snapshot if cold.
         """
         try:
-            weather_task_cc = get_weather_marine_report(
-                lat=harbour.lat,
-                lon=harbour.lon,
-                harbour_id=harbour.id,
-                harbour_name=harbour.name,
-                vessel_type=VesselType.COUNTRY_CRAFT,
-            )
-            weather_task_trawler = get_weather_marine_report(
-                lat=harbour.lat,
-                lon=harbour.lon,
-                harbour_id=harbour.id,
-                harbour_name=harbour.name,
-                vessel_type=VesselType.MECHANIZED_TRAWLER,
-            )
-
             # Determine existing entry or fallback baseline early
             existing = self.get_entry(harbour.id)
             fallback = self.create_fallback_entry(harbour) if existing is None else existing
@@ -221,6 +206,44 @@ class MarineDataCache:
                     return await asyncio.wait_for(coro, timeout=budget)
                 except Exception as leg_err:
                     return leg_err
+
+            async def _fetch_weather_both() -> Tuple[Any, Any]:
+                try:
+                    res_cc = await get_weather_marine_report(
+                        lat=harbour.lat,
+                        lon=harbour.lon,
+                        harbour_id=harbour.id,
+                        harbour_name=harbour.name,
+                        vessel_type=VesselType.COUNTRY_CRAFT,
+                    )
+                except Exception as cc_err:
+                    return cc_err, cc_err
+
+                cc_is_fallback = bool(
+                    res_cc.provenance and res_cc.provenance.metrics.get("is_fallback")
+                )
+                try:
+                    if cc_is_fallback:
+                        res_tr = await get_weather_marine_report(
+                            lat=harbour.lat,
+                            lon=harbour.lon,
+                            harbour_id=harbour.id,
+                            harbour_name=harbour.name,
+                            vessel_type=VesselType.MECHANIZED_TRAWLER,
+                            mock_metrics=get_fallback_marine_and_weather(harbour.lat, harbour.lon),
+                        )
+                    else:
+                        # Reuses _WEATHER_CACHE populated by COUNTRY_CRAFT above with zero extra HTTP calls
+                        res_tr = await get_weather_marine_report(
+                            lat=harbour.lat,
+                            lon=harbour.lon,
+                            harbour_id=harbour.id,
+                            harbour_name=harbour.name,
+                            vessel_type=VesselType.MECHANIZED_TRAWLER,
+                        )
+                except Exception as tr_err:
+                    res_tr = tr_err
+                return res_cc, res_tr
 
             # PFZ Recompute Guard: Skip compute_pfz_zones if existing PFZ is younger than 21600s
             skip_pfz = False
@@ -236,17 +259,12 @@ class MarineDataCache:
                     res_pfz = existing.pfz_report
                     pfz_computed_at = existing.pfz_computed_at
 
-            weather_coro = asyncio.gather(
-                weather_task_cc,
-                weather_task_trawler,
-                return_exceptions=True,
-            )
             if skip_pfz:
-                weather_results = await _bounded_leg(weather_coro, timeout)
+                weather_results = await _bounded_leg(_fetch_weather_both(), timeout)
             else:
                 pfz_task = compute_pfz_zones(harbour_id=harbour.id, max_candidates=3)
                 weather_results, res_pfz = await asyncio.gather(
-                    _bounded_leg(weather_coro, timeout),
+                    _bounded_leg(_fetch_weather_both(), timeout),
                     _bounded_leg(pfz_task, PFZ_WARM_BUDGET_SECONDS),
                 )
 
