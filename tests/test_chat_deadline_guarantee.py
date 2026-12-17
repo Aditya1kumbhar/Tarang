@@ -51,16 +51,15 @@ def _pfz_request() -> ChatRequest:
 
 
 def test_deadline_contract_defaults_align():
-    """Server guarantee is 45 s; provider budgets leave template headroom."""
+    """Server guarantee is 45 s; synthesis stage hard cap is 14 s with 6 s attempt caps."""
     assert config.AI_TIMEOUT_SECONDS == 45.0
     assert config.NUGEN_SYNTHESIS_BUDGET_SECONDS == 8.0
     assert config.GEMINI_SYNTHESIS_BUDGET_SECONDS == 8.0
     assert orchestrator.GLOBAL_CHAT_DEADLINE_SECONDS == 45.0
-    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS == 20.0
-    provider_total = (
-        config.NUGEN_SYNTHESIS_BUDGET_SECONDS + config.GEMINI_SYNTHESIS_BUDGET_SECONDS
-    )
-    assert provider_total < orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS
+    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS == 14.0
+    assert orchestrator.SYNTHESIS_ATTEMPT_CAP_SECONDS == 6.0
+    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS < orchestrator.GLOBAL_CHAT_DEADLINE_SECONDS
+    assert 2 * orchestrator.SYNTHESIS_ATTEMPT_CAP_SECONDS < orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS
 
 
 @pytest.mark.asyncio

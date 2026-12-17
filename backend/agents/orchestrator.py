@@ -69,7 +69,7 @@ logger = logging.getLogger(__name__)
 # the same default; the frontend waits 75 s). The synthesis gate below spends
 # only the time remaining under this deadline, minus an assembly margin.
 GLOBAL_CHAT_DEADLINE_SECONDS = AI_TIMEOUT_SECONDS
-SYNTHESIS_STAGE_BUDGET_SECONDS = 20.0
+SYNTHESIS_STAGE_BUDGET_SECONDS = 14.0
 RESPONSE_ASSEMBLY_MARGIN_SECONDS = 2.0
 GEMINI_MODEL_COOLDOWN_SECONDS = 300.0
 SYNTHESIS_ATTEMPT_CAP_SECONDS = 6.0
@@ -957,6 +957,7 @@ async def _call_nugen_synthesis(
     """
     Synthesize marine advisory using Nugen Aligned Model Inference API.
     POSTs OpenAI-compatible chat completion payload to NUGEN_BASE_URL.
+    Enforces a hard asyncio.wait_for cap (max 6s) and triggers 120s cooldown on failure/timeout.
     Returns Optional[str], never raises.
     """
     global _NUGEN_COOLDOWN_UNTIL
@@ -967,12 +968,18 @@ async def _call_nugen_synthesis(
         logger.info("Nugen API in 120s cooldown period; skipping Nugen synthesis.")
         return None
 
-    if max_synthesis_budget <= 0.0:
+    attempt_budget = min(
+        max_synthesis_budget,
+        NUGEN_SYNTHESIS_BUDGET_SECONDS,
+        SYNTHESIS_ATTEMPT_CAP_SECONDS,
+    )
+    if attempt_budget <= 0.0:
         return None
 
     state.models_attempted.append(NUGEN_MODEL_ID)
 
-    try:
+    async def _attempt_nugen() -> Optional[str]:
+        global _NUGEN_COOLDOWN_UNTIL
         system_instruction, user_prompt = _build_synthesis_prompts(state, evidence)
         payload = {
             "model": NUGEN_MODEL_ID,
@@ -990,14 +997,11 @@ async def _call_nugen_synthesis(
         }
 
         client = _get_nugen_client()
-        res = await asyncio.wait_for(
-            client.post(
-                NUGEN_BASE_URL,
-                headers=headers,
-                json=payload,
-                timeout=max_synthesis_budget,
-            ),
-            timeout=max_synthesis_budget,
+        res = await client.post(
+            NUGEN_BASE_URL,
+            headers=headers,
+            json=payload,
+            timeout=attempt_budget,
         )
 
         if res.status_code == 200:
@@ -1041,15 +1045,83 @@ async def _call_nugen_synthesis(
             )
             _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
             return None
+        return None
+
+    try:
+        return await asyncio.wait_for(_attempt_nugen(), timeout=attempt_budget)
     except (asyncio.TimeoutError, httpx.TimeoutException):
-        logger.warning("Nugen synthesis timed out after %.1fs", max_synthesis_budget)
+        logger.warning("Nugen synthesis timed out after %.2fs; engaging 120s cooldown.", attempt_budget)
         _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
         return None
+    except asyncio.CancelledError:
+        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
+        raise
     except Exception as err:
         logger.warning("Nugen synthesis error: %s", err)
         _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
         return None
 
+
+async def _attempt_gemini_model_request(
+    client: httpx.AsyncClient,
+    model: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    attempt_budget: float,
+) -> Optional[str]:
+    """Execute one Gemini model HTTP attempt (including optional 400 retry) and extract cleaned text."""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    model_start = time.perf_counter()
+    res = await client.post(url, headers=headers, json=payload, timeout=attempt_budget)
+    # If 400 and thinkingConfig was passed, retry once without thinkingConfig only while attempt budget remains
+    if res.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
+        rem_timeout = attempt_budget - (time.perf_counter() - model_start)
+        if rem_timeout > 0.0:
+            fallback_payload = {
+                "contents": payload["contents"],
+                "generationConfig": {
+                    "temperature": 0.5,
+                    "maxOutputTokens": 2048,
+                },
+            }
+            res = await client.post(url, headers=headers, json=fallback_payload, timeout=rem_timeout)
+
+    if res.status_code == 200:
+        data = res.json()
+        candidates_resp = data.get("candidates", [])
+        if candidates_resp:
+            parts = candidates_resp[0].get("content", {}).get("parts", [])
+            if parts and "text" in parts[0]:
+                text = parts[0]["text"].strip()
+                if text:
+                    # Server-side output check for data/prompt leakage (LLM_HARDENING Requirement)
+                    if _has_sensitive_output_leakage(text):
+                        return None
+                    # Anti-vibe hygiene: strictly strip em dashes and any unicode emojis
+                    text = text.replace("—", " - ").replace("–", " - ")
+                    text = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55]", "", text)
+                    cleaned = text.strip()
+                    if cleaned:
+                        return cleaned
+        logger.warning("Gemini model %s returned HTTP 200 with empty candidate text.", model)
+        return None
+    if res.status_code in (429, 503):
+        logger.warning(
+            "Gemini model %s returned HTTP %s; engaging %.0fs per-model cooldown and trying next model: %s",
+            model,
+            res.status_code,
+            GEMINI_MODEL_COOLDOWN_SECONDS,
+            _response_preview(res),
+        )
+        _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
+        return None
+
+    logger.warning(
+        "Gemini model %s returned status %s: %s",
+        model,
+        res.status_code,
+        _response_preview(res),
+    )
     return None
 
 
@@ -1061,7 +1133,7 @@ async def _call_gemini_synthesis(
     """
     Synthesize marine advisory using Google Gemini API with high-intelligence reasoning.
     Grounds LLM synthesis in deterministic physical observations and safety circuit breakers.
-    Enforces per-model 300s cooldown on HTTP 429/503 and caps first model at 6s when fallback remains.
+    Enforces a hard asyncio.wait_for 6s cap per model attempt and 300s per-model cooldown on 429/503/timeout.
     """
     if not GEMINI_API_KEY:
         state.synthesis_mode = "template_fallback"
@@ -1110,6 +1182,7 @@ async def _call_gemini_synthesis(
 
     client = _get_gemini_client()
     synthesis_start = time.perf_counter()
+    per_model_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
 
     for idx, model in enumerate(active_models):
         time_elapsed = time.perf_counter() - synthesis_start
@@ -1125,82 +1198,32 @@ async def _call_gemini_synthesis(
             logger.warning("Synthesis budget (%.1fs) spent; stopping model cascade.", max_synthesis_budget)
             break
 
-        has_more_fallbacks = idx < (len(active_models) - 1)
-        per_model_timeout = (
-            min(SYNTHESIS_ATTEMPT_CAP_SECONDS, time_remaining)
-            if has_more_fallbacks
-            else time_remaining
-        )
+        per_model_timeout = min(per_model_cap, time_remaining)
         state.models_attempted.append(model)
-        model_start = time.perf_counter()
 
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            res = await asyncio.wait_for(
-                client.post(url, headers=headers, json=payload, timeout=per_model_timeout),
+            cleaned = await asyncio.wait_for(
+                _attempt_gemini_model_request(client, model, headers, payload, per_model_timeout),
                 timeout=per_model_timeout,
             )
-            # If 400 and thinkingConfig was passed, retry once without thinkingConfig for older models
-            if res.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
-                model_elapsed = time.perf_counter() - model_start
-                rem_timeout = min(
-                    max(0.5, per_model_timeout - model_elapsed),
-                    max(0.5, max_synthesis_budget - (time.perf_counter() - synthesis_start)),
-                )
-                fallback_payload = {
-                    "contents": payload["contents"],
-                    "generationConfig": {
-                        "temperature": 0.5,
-                        "maxOutputTokens": 2048,
-                    }
-                }
-                res = await asyncio.wait_for(
-                    client.post(url, headers=headers, json=fallback_payload, timeout=rem_timeout),
-                    timeout=rem_timeout,
-                )
-
-            if res.status_code == 200:
-                data = res.json()
-                candidates_resp = data.get("candidates", [])
-                if candidates_resp:
-                    parts = candidates_resp[0].get("content", {}).get("parts", [])
-                    if parts and "text" in parts[0]:
-                        text = parts[0]["text"].strip()
-                        if text:
-                            # Server-side output check for data/prompt leakage (LLM_HARDENING Requirement)
-                            if _has_sensitive_output_leakage(text):
-                                continue
-                            # Anti-vibe hygiene: strictly strip em dashes and any unicode emojis
-                            text = text.replace("—", " - ").replace("–", " - ")
-                            text = re.sub(r"[\U00010000-\U0010ffff\u2600-\u27bf\u2300-\u23ff\u2b50\u2b55]", "", text)
-                            cleaned = text.strip()
-                            if cleaned:
-                                _GEMINI_MODEL_COOLDOWNS.pop(model, None)
-                                state.synthesis_mode = "gemini"
-                                state.synthesis_model = model
-                                return cleaned
-                logger.warning("Gemini model %s returned HTTP 200 with empty candidate text.", model)
-            elif res.status_code in (429, 503):
-                logger.warning(
-                    "Gemini model %s returned HTTP %s; engaging %.0fs per-model cooldown and trying next model: %s",
-                    model,
-                    res.status_code,
-                    GEMINI_MODEL_COOLDOWN_SECONDS,
-                    _response_preview(res),
-                )
-                _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
-                continue
-            else:
-                logger.warning(
-                    "Gemini model %s returned status %s: %s",
-                    model,
-                    res.status_code,
-                    _response_preview(res),
-                )
-                continue
-        except (asyncio.TimeoutError, httpx.TimeoutException):
-            logger.warning("Gemini model %s timed out after %.1fs", model, per_model_timeout)
+            if cleaned:
+                _GEMINI_MODEL_COOLDOWNS.pop(model, None)
+                state.synthesis_mode = "gemini"
+                state.synthesis_model = model
+                return cleaned
             continue
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            logger.warning(
+                "Gemini model %s timed out after %.2fs; engaging %.0fs per-model cooldown and trying next model.",
+                model,
+                per_model_timeout,
+                GEMINI_MODEL_COOLDOWN_SECONDS,
+            )
+            _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
+            continue
+        except asyncio.CancelledError:
+            _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
+            raise
         except Exception as err:
             logger.warning("Gemini model %s attempt error: %s", model, err)
             continue
@@ -1682,6 +1705,8 @@ async def synthesize_response(
     stage_budget = max_budget if max_budget is not None else _SYNTHESIS_BUDGET_VAR.get()
     if stage_budget is None:
         stage_budget = SYNTHESIS_STAGE_BUDGET_SECONDS
+    else:
+        stage_budget = min(stage_budget, SYNTHESIS_STAGE_BUDGET_SECONDS)
 
     # 4. Dynamic LLM Synthesis (Nugen aligned model -> Gemini Flash -> Template fallback)
     nugen_used = False
@@ -1695,12 +1720,7 @@ async def synthesize_response(
                 logger.info("Nugen API in 120s cooldown period; skipping Nugen synthesis.")
             else:
                 remaining_for_nugen = stage_budget - (time.perf_counter() - t_start)
-                active_gemini_models = _get_active_gemini_models() if GEMINI_API_KEY else []
-                nugen_cap = (
-                    min(NUGEN_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
-                    if active_gemini_models
-                    else NUGEN_SYNTHESIS_BUDGET_SECONDS
-                )
+                nugen_cap = min(NUGEN_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
                 nugen_budget = min(nugen_cap, remaining_for_nugen)
                 if nugen_budget > 0.0:
                     nugen_attempted = True
@@ -1738,7 +1758,9 @@ async def synthesize_response(
         if not nugen_used:
             if GEMINI_API_KEY:
                 remaining_for_gemini = stage_budget - (time.perf_counter() - t_start)
-                if nugen_attempted and remaining_for_gemini < MIN_SYNTHESIS_RETRY_BUDGET_SECONDS:
+                if remaining_for_gemini <= 0.0 or (
+                    nugen_attempted and remaining_for_gemini < MIN_SYNTHESIS_RETRY_BUDGET_SECONDS
+                ):
                     logger.warning(
                         "Remaining synthesis budget (%.2fs) under %.1fs after Nugen failure; using template fallback immediately.",
                         remaining_for_gemini,
@@ -1756,12 +1778,8 @@ async def synthesize_response(
                         state.synthesis_mode = "template_fallback"
                         state.synthesis_model = None
                     else:
-                        first_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
-                        desired_gemini_budget = (
-                            first_cap + GEMINI_SYNTHESIS_BUDGET_SECONDS
-                            if len(active_gemini_models) > 1
-                            else GEMINI_SYNTHESIS_BUDGET_SECONDS
-                        )
+                        per_model_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
+                        desired_gemini_budget = len(active_gemini_models) * per_model_cap
                         gemini_budget = min(desired_gemini_budget, remaining_for_gemini)
                         if gemini_budget > 0.0:
                             try:

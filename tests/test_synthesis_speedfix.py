@@ -99,8 +99,8 @@ async def test_503_model_skipped_on_next_chat_and_goes_straight_to_lite():
         assert state2.models_attempted == ["gemini-3.5-flash-lite"]
         assert len(gemini_calls) == 1
         assert "gemini-3.5-flash-lite:generateContent" in gemini_calls[0][0]
-        # No further fallback remains, so lite receives full GEMINI_SYNTHESIS_BUDGET_SECONDS (8.0s)
-        assert gemini_calls[0][1] == pytest.approx(orchestrator.GEMINI_SYNTHESIS_BUDGET_SECONDS, abs=0.2)
+        # Every Gemini model attempt is hard-capped at SYNTHESIS_ATTEMPT_CAP_SECONDS (6.0s)
+        assert gemini_calls[0][1] == pytest.approx(orchestrator.SYNTHESIS_ATTEMPT_CAP_SECONDS, abs=0.2)
 
 
 @pytest.mark.asyncio
@@ -182,12 +182,12 @@ async def test_lite_attempted_after_nugen_429_plus_primary_503_within_budget():
     assert state.synthesis_mode == "gemini"
     assert state.synthesis_model == "gemini-3.5-flash-lite"
 
-    # Nugen attempt and first Gemini attempt are each capped at 6.0s when fallbacks remain
+    # Nugen and every Gemini model attempt are each capped at 6.0s within the 14s stage cap
     assert nugen_timeouts == [pytest.approx(6.0, abs=0.2)]
     assert "gemini-3.6-flash" in gemini_attempts[0][0]
     assert gemini_attempts[0][1] == pytest.approx(6.0, abs=0.2)
     assert "gemini-3.5-flash-lite" in gemini_attempts[1][0]
-    assert gemini_attempts[1][1] >= 7.5
+    assert gemini_attempts[1][1] == pytest.approx(6.0, abs=0.2)
 
     # Nugen 429 cooldown remains 120s; Gemini primary cooldown is 300s
     assert orchestrator._NUGEN_COOLDOWN_UNTIL == pytest.approx(5120.0)
@@ -196,7 +196,7 @@ async def test_lite_attempted_after_nugen_429_plus_primary_503_within_budget():
 
 @pytest.mark.asyncio
 async def test_lite_still_gets_full_chance_when_nugen_and_primary_consume_their_6s_caps():
-    """Even when Nugen (6s) and primary (6s) consume full 6s caps, 8s remains in 20s stage budget for lite."""
+    """Within 14s stage hard cap, Nugen (6s) + primary (6s) leaves 2s for lite; fast failures leave full 6s."""
     lite_timeouts = []
     perf_now = [100.0]
 
@@ -231,7 +231,7 @@ async def test_lite_still_gets_full_chance_when_nugen_and_primary_consume_their_
     assert state.synthesis_mode == "gemini"
     assert state.synthesis_model == "gemini-3.5-flash-lite"
     assert state.models_attempted == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
-    assert lite_timeouts == [pytest.approx(8.0, abs=0.1)]
+    assert lite_timeouts == [pytest.approx(2.0, abs=0.1)]
 
 
 @pytest.mark.asyncio
@@ -337,8 +337,8 @@ async def test_remaining_budget_under_2s_after_failure_templates_immediately():
 
 
 @pytest.mark.asyncio
-async def test_nugen_uncapped_when_no_gemini_fallback_and_verdict_guard_preserved():
-    """When no Gemini fallback remains, Nugen keeps full 8s budget; verdict guard still rejects bad text."""
+async def test_nugen_capped_when_no_gemini_fallback_and_verdict_guard_preserved():
+    """Even when no Gemini fallback remains, Nugen is capped at 6s; verdict guard still rejects bad text."""
     nugen_timeouts = []
 
     async def mock_nugen_post(url, **kwargs):
@@ -358,6 +358,229 @@ async def test_nugen_uncapped_when_no_gemini_fallback_and_verdict_guard_preserve
         state = _make_state()
         await orchestrator.synthesize_response(state)
 
-    assert nugen_timeouts == [pytest.approx(orchestrator.NUGEN_SYNTHESIS_BUDGET_SECONDS, abs=0.2)]
+    assert nugen_timeouts == [pytest.approx(orchestrator.SYNTHESIS_ATTEMPT_CAP_SECONDS, abs=0.2)]
     assert state.synthesis_mode == "template_fallback"
     assert state.synthesis_model is None
+
+
+@pytest.mark.asyncio
+async def test_sleeping_nugen_aborts_at_cap_triggers_cooldown_and_falls_back_to_gemini(monkeypatch):
+    """Nugen sleeping past attempt cap aborts via asyncio.wait_for near cap, sets 120s cooldown, and Gemini runs."""
+    import time as _time
+
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_ATTEMPT_CAP_SECONDS", 0.15)
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_STAGE_BUDGET_SECONDS", 1.0)
+    monkeypatch.setattr(orchestrator, "MIN_SYNTHESIS_RETRY_BUDGET_SECONDS", 0.05)
+
+    async def sleeping_nugen_post(url, **kwargs):
+        await asyncio.sleep(5.0)
+        return _mock_response(200, json_body={"choices": [{"message": {"content": "Too late"}}]})
+
+    async def fast_gemini_post(url, **kwargs):
+        return _mock_response(
+            200,
+            json_body={"candidates": [{"content": {"parts": [{"text": "LOW Risk Malvan advisory via Gemini."}]}}]},
+        )
+
+    nugen_client = AsyncMock()
+    nugen_client.post = AsyncMock(side_effect=sleeping_nugen_post)
+    gemini_client = AsyncMock()
+    gemini_client.post = AsyncMock(side_effect=fast_gemini_post)
+
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", "mock-nugen-key"), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", "mock-nugen-model"), \
+         patch("backend.agents.orchestrator.GEMINI_API_KEY", "mock-gemini-key"), \
+         patch("backend.agents.orchestrator.GEMINI_MODEL", "gemini-3.6-flash"), \
+         patch("backend.agents.orchestrator._get_nugen_client", return_value=nugen_client), \
+         patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client):
+        t0 = _time.perf_counter()
+        state = _make_state("malvan")
+        await orchestrator.synthesize_response(state)
+        elapsed = _time.perf_counter() - t0
+
+        assert elapsed < 0.5
+        assert state.models_attempted == ["mock-nugen-model", "gemini-3.6-flash"]
+        assert state.synthesis_mode == "gemini"
+        assert state.synthesis_model == "gemini-3.6-flash"
+        assert orchestrator._NUGEN_COOLDOWN_UNTIL > _time.time()
+
+        # Next chat skips Nugen immediately because timeout engaged its cooldown
+        state2 = _make_state("malvan")
+        await orchestrator.synthesize_response(state2)
+        assert nugen_client.post.call_count == 1
+        assert state2.models_attempted == ["gemini-3.6-flash"]
+
+
+@pytest.mark.asyncio
+async def test_sleeping_gemini_primary_aborts_at_cap_triggers_cooldown_and_lite_runs(monkeypatch):
+    """Gemini primary sleeping past cap aborts near cap, engages 300s cooldown, and lite answers immediately."""
+    import time as _time
+
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_ATTEMPT_CAP_SECONDS", 0.15)
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_STAGE_BUDGET_SECONDS", 1.0)
+    monkeypatch.setattr(orchestrator, "MIN_SYNTHESIS_RETRY_BUDGET_SECONDS", 0.05)
+
+    async def mock_gemini_post(url, **kwargs):
+        if "gemini-3.6-flash" in url:
+            await asyncio.sleep(5.0)
+        return _mock_response(
+            200,
+            json_body={"candidates": [{"content": {"parts": [{"text": "LOW Risk Malvan advisory via lite."}]}}]},
+        )
+
+    gemini_client = AsyncMock()
+    gemini_client.post = AsyncMock(side_effect=mock_gemini_post)
+
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", ""), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", ""), \
+         patch("backend.agents.orchestrator.GEMINI_API_KEY", "mock-gemini-key"), \
+         patch("backend.agents.orchestrator.GEMINI_MODEL", "gemini-3.6-flash"), \
+         patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client):
+        t0 = _time.perf_counter()
+        state = _make_state("malvan")
+        await orchestrator.synthesize_response(state)
+        elapsed = _time.perf_counter() - t0
+
+        assert elapsed < 0.5
+        assert state.models_attempted == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+        assert state.synthesis_mode == "gemini"
+        assert state.synthesis_model == "gemini-3.5-flash-lite"
+        assert "gemini-3.6-flash" in orchestrator._GEMINI_MODEL_COOLDOWNS
+        assert "gemini-3.5-flash-lite" not in orchestrator._GEMINI_MODEL_COOLDOWNS
+
+        # Next chat within cooldown skips gemini-3.6-flash and goes straight to lite
+        state2 = _make_state("malvan")
+        await orchestrator.synthesize_response(state2)
+        assert state2.models_attempted == ["gemini-3.5-flash-lite"]
+        assert state2.synthesis_model == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.asyncio
+async def test_all_providers_sleep_past_cap_bounded_by_total_hard_cap_then_template(monkeypatch):
+    """When Nugen, Gemini primary, and Gemini lite all sleep past caps, total synthesis aborts within stage cap -> template."""
+    import time as _time
+
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_ATTEMPT_CAP_SECONDS", 0.15)
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_STAGE_BUDGET_SECONDS", 0.40)
+    monkeypatch.setattr(orchestrator, "MIN_SYNTHESIS_RETRY_BUDGET_SECONDS", 0.05)
+
+    async def sleeping_post(*args, **kwargs):
+        await asyncio.sleep(5.0)
+        return _mock_response(200)
+
+    nugen_client = AsyncMock()
+    nugen_client.post = AsyncMock(side_effect=sleeping_post)
+    gemini_client = AsyncMock()
+    gemini_client.post = AsyncMock(side_effect=sleeping_post)
+
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", "mock-nugen-key"), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", "mock-nugen-model"), \
+         patch("backend.agents.orchestrator.GEMINI_API_KEY", "mock-gemini-key"), \
+         patch("backend.agents.orchestrator.GEMINI_MODEL", "gemini-3.6-flash"), \
+         patch("backend.agents.orchestrator._get_nugen_client", return_value=nugen_client), \
+         patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client):
+        t0 = _time.perf_counter()
+        state = _make_state("malvan")
+        await orchestrator.synthesize_response(state)
+        elapsed = _time.perf_counter() - t0
+
+        assert elapsed < 0.75
+        assert state.synthesis_mode == "template_fallback"
+        assert state.synthesis_model is None
+        assert "Malvan" in state.recommendation
+        assert state.models_attempted == [
+            "mock-nugen-model",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+        ]
+        assert orchestrator._NUGEN_COOLDOWN_UNTIL > _time.time()
+        assert "gemini-3.6-flash" in orchestrator._GEMINI_MODEL_COOLDOWNS
+        assert "gemini-3.5-flash-lite" in orchestrator._GEMINI_MODEL_COOLDOWNS
+
+
+@pytest.mark.asyncio
+async def test_gemini_400_retry_cannot_exceed_per_model_wait_for_cap(monkeypatch):
+    """HTTP 400 retry inside Gemini attempt is bounded by the same per-model asyncio.wait_for cap."""
+    import time as _time
+
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_ATTEMPT_CAP_SECONDS", 0.15)
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_STAGE_BUDGET_SECONDS", 1.0)
+    monkeypatch.setattr(orchestrator, "MIN_SYNTHESIS_RETRY_BUDGET_SECONDS", 0.05)
+
+    async def mock_gemini_post(url, **kwargs):
+        if "gemini-3.6-flash" in url:
+            payload = kwargs.get("json", {})
+            if "thinkingConfig" in payload.get("generationConfig", {}):
+                await asyncio.sleep(0.10)
+                return _mock_response(400, text="thinkingConfig unsupported")
+            # Retry hangs well past remaining 0.05s budget
+            await asyncio.sleep(5.0)
+        return _mock_response(
+            200,
+            json_body={"candidates": [{"content": {"parts": [{"text": "LOW Risk fallback lite response."}]}}]},
+        )
+
+    gemini_client = AsyncMock()
+    gemini_client.post = AsyncMock(side_effect=mock_gemini_post)
+
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", ""), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", ""), \
+         patch("backend.agents.orchestrator.GEMINI_API_KEY", "mock-gemini-key"), \
+         patch("backend.agents.orchestrator.GEMINI_MODEL", "gemini-3.6-flash"), \
+         patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client):
+        t0 = _time.perf_counter()
+        state = _make_state("malvan")
+        await orchestrator.synthesize_response(state)
+        elapsed = _time.perf_counter() - t0
+
+        assert elapsed < 0.5
+        assert state.synthesis_mode == "gemini"
+        assert state.synthesis_model == "gemini-3.5-flash-lite"
+        assert state.models_attempted == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+        assert "gemini-3.6-flash" in orchestrator._GEMINI_MODEL_COOLDOWNS
+
+
+@pytest.mark.asyncio
+async def test_run_orchestrator_total_synthesis_bounded_when_providers_sleep(monkeypatch):
+    """End-to-end run_orchestrator bounds synthesis at short stage cap and returns template_fallback."""
+    import time as _time
+    from backend.schemas.models import ChatRequest, HarbourID
+    from backend.tools.marine_cache import marine_cache
+    from backend.tools.ocean_pfz_tool import load_harbours_dict
+
+    malvan = load_harbours_dict()["malvan"]
+    marine_cache.set_entry(marine_cache.create_fallback_entry(malvan))
+
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_ATTEMPT_CAP_SECONDS", 0.15)
+    monkeypatch.setattr(orchestrator, "SYNTHESIS_STAGE_BUDGET_SECONDS", 0.35)
+    monkeypatch.setattr(orchestrator, "MIN_SYNTHESIS_RETRY_BUDGET_SECONDS", 0.05)
+
+    async def sleeping_post(*args, **kwargs):
+        await asyncio.sleep(5.0)
+        return _mock_response(200)
+
+    nugen_client = AsyncMock()
+    nugen_client.post = AsyncMock(side_effect=sleeping_post)
+    gemini_client = AsyncMock()
+    gemini_client.post = AsyncMock(side_effect=sleeping_post)
+
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", "mock-nugen-key"), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", "mock-nugen-model"), \
+         patch("backend.agents.orchestrator.GEMINI_API_KEY", "mock-gemini-key"), \
+         patch("backend.agents.orchestrator.GEMINI_MODEL", "gemini-3.6-flash"), \
+         patch("backend.agents.orchestrator._get_nugen_client", return_value=nugen_client), \
+         patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client):
+        t0 = _time.perf_counter()
+        res = await orchestrator.run_orchestrator(
+            ChatRequest(
+                message="Is it safe at Malvan today?",
+                harbour_id=HarbourID.MALVAN,
+                vessel_type=VesselType.COUNTRY_CRAFT,
+            )
+        )
+        elapsed = _time.perf_counter() - t0
+
+    assert elapsed < 1.5
+    assert res.synthesis_mode == "template_fallback"
+    assert "Malvan" in res.recommendation
+    assert res.map_payload["type"] == "FeatureCollection"
