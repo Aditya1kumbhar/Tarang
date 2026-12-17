@@ -177,19 +177,19 @@ async def test_gemini_uses_header_deduplicates_models_no_14s_clamp_and_records_a
     assert state.models_attempted == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert state.synthesis_model == "gemini-3.5-flash-lite"
 
-    # First call verifies no ?key= in URL, header auth, and 6.0s cap when fallback remains
+    # First call verifies no ?key= in URL, header auth, and 4.0s cap when fallback remains
     first_call = mock_client.post.call_args_list[0]
     assert "?key=" not in first_call.args[0]
     assert "gemini-3.6-flash:generateContent" in first_call.args[0]
     assert first_call.kwargs["headers"]["x-goog-api-key"] == "secret-gemini-key"
-    assert first_call.kwargs["timeout"] == pytest.approx(6.0, abs=0.2)
+    assert first_call.kwargs["timeout"] == pytest.approx(4.0, abs=0.2)
 
-    # Second call verifies fallback model is also hard-capped at 6.0s (no >6s hang)
+    # Second call verifies fallback lite model gets >=4.0s reserved (up to 6.0s cap)
     second_call = mock_client.post.call_args_list[1]
     assert "?key=" not in second_call.args[0]
     assert "gemini-3.5-flash-lite:generateContent" in second_call.args[0]
     assert second_call.kwargs["headers"]["x-goog-api-key"] == "secret-gemini-key"
-    assert second_call.kwargs["timeout"] == pytest.approx(6.0, abs=0.2)
+    assert 4.0 <= second_call.kwargs["timeout"] <= 6.1
 
 
 @pytest.mark.asyncio

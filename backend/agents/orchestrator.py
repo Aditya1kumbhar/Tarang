@@ -72,7 +72,11 @@ GLOBAL_CHAT_DEADLINE_SECONDS = AI_TIMEOUT_SECONDS
 SYNTHESIS_STAGE_BUDGET_SECONDS = 14.0
 RESPONSE_ASSEMBLY_MARGIN_SECONDS = 2.0
 GEMINI_MODEL_COOLDOWN_SECONDS = 300.0
-SYNTHESIS_ATTEMPT_CAP_SECONDS = 6.0
+SYNTHESIS_ATTEMPT_CAP_SECONDS = 4.0
+NUGEN_ATTEMPT_CAP_SECONDS = 4.0
+GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS = 4.0
+GEMINI_LITE_RESERVE_SECONDS = 4.0
+GEMINI_LITE_ATTEMPT_CAP_SECONDS = 6.0
 MIN_SYNTHESIS_RETRY_BUDGET_SECONDS = 2.0
 
 _SYNTHESIS_BUDGET_VAR: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
@@ -102,6 +106,147 @@ HARBOUR_KEYWORDS = {
     "kakinada": ["kakinada", "కాకినాడ", "काकीनाडा", "coringa"],
     "paradip": ["paradip", "ପାରାଦୀପ", "पारादीप", "odisha"],
 }
+
+
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+_TOMORROW_BASE_KEYWORDS = (
+    "tomorrow", "tmrw", "நாளை", "कल", "നാളെ", "రేపు", "કાલે", "ಬೆಳಿಗ್ಗೆ", "उद्या", "কাল", "ଆସନ୍ତାକାଲି",
+)
+_TOMORROW_EVENING_PATTERNS = (
+    re.compile(r"\bevening\b"),
+    re.compile(r"\beve\b"),
+    re.compile(r"\bdusk\b"),
+    re.compile(r"\bsunset\b"),
+    re.compile(r"\b6\s*pm\b"),
+    re.compile(r"\b18:00\b"),
+)
+_TOMORROW_EVENING_SUBSTRS = (
+    "மாலை", "വൈകുന്നേരം", "വൈകിട്ട്", "സന്ധ്യ", "शाम", "सायं", "संध्याकाळ",
+    "సాయంత్రం", "ಸಂಜೆ", "સાંજે", "সন্ধ্যা", "বিকাল", "ସନ୍ଧ୍ୟା",
+)
+_TOMORROW_AFTERNOON_PATTERNS = (
+    re.compile(r"\bafternoon\b"),
+)
+_TOMORROW_AFTERNOON_SUBSTRS = (
+    "மதியம்", "ഉച്ചയ്ക്ക്", "दोपहर", "दुपारी", "మధ్యాహ్నం", "ಮಧ್ಯಾಹ್ನ", "બપોરે", "দুপুর",
+)
+_TOMORROW_NOON_PATTERNS = (
+    re.compile(r"\bnoon\b"),
+    re.compile(r"\bmidday\b"),
+    re.compile(r"\b12:00\b"),
+)
+_TOMORROW_NIGHT_PATTERNS = (
+    re.compile(r"\bnight\b"),
+    re.compile(r"\b21:00\b"),
+)
+_TOMORROW_NIGHT_SUBSTRS = (
+    "இரவு", "രാത്രി", "रात", "रात्री", "రాత్రి", "ರಾತ್ರಿ", "રાત્રે", "রাত", "ରାତି",
+)
+_TOMORROW_MORNING_PATTERNS = (
+    re.compile(r"\bmorning\b"),
+    re.compile(r"\bdawn\b"),
+    re.compile(r"\bsunrise\b"),
+    re.compile(r"\b6\s*am\b"),
+    re.compile(r"\b0?6:00\b"),
+)
+_TOMORROW_MORNING_SUBSTRS = (
+    "காலை", "രാവിലെ", "सुबह", "सकाळी", "ಬೆಳಿಗ್ಗೆ", "ఉదయం", "સવારે", "সকাল", "ସକାଳ",
+)
+
+
+def _parse_tomorrow_target_dt(
+    lower_query: str,
+    now_utc: Optional[datetime] = None,
+) -> Optional[datetime]:
+    """Resolve tomorrow time-of-day phrases into a UTC target datetime (IST-aligned)."""
+    if not any(k in lower_query for k in _TOMORROW_BASE_KEYWORDS):
+        return None
+
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    tomorrow_ist_date = (ref_utc.astimezone(_IST_TZ) + timedelta(days=1)).date()
+
+    if any(p.search(lower_query) for p in _TOMORROW_EVENING_PATTERNS) or any(
+        s in lower_query for s in _TOMORROW_EVENING_SUBSTRS
+    ):
+        target_time = dt_time(18, 0)
+    elif any(p.search(lower_query) for p in _TOMORROW_AFTERNOON_PATTERNS) or any(
+        s in lower_query for s in _TOMORROW_AFTERNOON_SUBSTRS
+    ):
+        target_time = dt_time(14, 0)
+    elif any(p.search(lower_query) for p in _TOMORROW_NOON_PATTERNS):
+        target_time = dt_time(12, 0)
+    elif any(p.search(lower_query) for p in _TOMORROW_NIGHT_PATTERNS) or any(
+        s in lower_query for s in _TOMORROW_NIGHT_SUBSTRS
+    ):
+        target_time = dt_time(21, 0)
+    elif any(p.search(lower_query) for p in _TOMORROW_MORNING_PATTERNS) or any(
+        s in lower_query for s in _TOMORROW_MORNING_SUBSTRS
+    ):
+        target_time = dt_time(6, 0)
+    else:
+        target_time = dt_time(6, 0)
+
+    return datetime.combine(tomorrow_ist_date, target_time, tzinfo=_IST_TZ).astimezone(timezone.utc)
+
+
+def _describe_forecast_horizon(
+    state: OrchestratorState,
+    weather_is_fallback: bool,
+) -> Tuple[bool, str, str, Optional[str]]:
+    """
+    Return (is_tomorrow_forecast, horizon_title, period_phrase, granularity_note)
+    for target_dt queries, flagging daily/baseline/range limits honestly.
+    """
+    if state.target_dt is None or state.custom_weather_params is not None:
+        return False, "", "", None
+
+    target_utc = (
+        state.target_dt
+        if state.target_dt.tzinfo is not None
+        else state.target_dt.replace(tzinfo=timezone.utc)
+    )
+    target_ist = target_utc.astimezone(_IST_TZ)
+    hhmm = target_ist.strftime("%H:%M")
+    horizon_title = f"Tomorrow {hhmm} IST"
+    period_phrases = {
+        6: "tomorrow morning (06:00 IST)",
+        12: "tomorrow noon (12:00 IST)",
+        14: "tomorrow afternoon (14:00 IST)",
+        18: "tomorrow evening (18:00 IST)",
+        21: "tomorrow night (21:00 IST)",
+    }
+    period_phrase = period_phrases.get(target_ist.hour, f"tomorrow ({hhmm} IST)")
+
+    if weather_is_fallback:
+        note = (
+            f"Requested {horizon_title} ({period_phrase}), but live hourly forecast is unavailable; "
+            "showing daily/regional offline climatological baseline only."
+        )
+        return False, horizon_title, period_phrase, note
+
+    granularity_note: Optional[str] = None
+    wr = state.weather_report
+    if wr is not None and wr.evidence_ledger_entry and wr.provenance:
+        source_ds = wr.provenance.source_dataset or ""
+        ts_str = wr.evidence_ledger_entry.timestamp_utc or ""
+        if ("Open-Meteo" in source_ds or "Daily" in source_ds) and ts_str:
+            try:
+                selected_dt = datetime.fromisoformat(ts_str)
+                if selected_dt.tzinfo is None:
+                    selected_dt = selected_dt.replace(tzinfo=timezone.utc)
+                diff_seconds = abs((selected_dt - target_utc).total_seconds())
+                if diff_seconds > 7200.0:
+                    matched_ist = selected_dt.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M IST")
+                    granularity_note = (
+                        f"Requested {horizon_title}, but available forecast data only supports "
+                        f"daily/bounded granularity (nearest available window: {matched_ist})."
+                    )
+            except ValueError:
+                pass
+
+    return True, horizon_title, period_phrase, granularity_note
 
 
 # ==============================================================================
@@ -268,15 +413,10 @@ def plan_execution(request: ChatRequest, state: OrchestratorState) -> None:
         state.intent = "conversational_advisory"
         agents.extend(["WeatherHazardAgent", "GeospatialNavigationAgent"])
 
-    # Tomorrow-morning intent detection -> Target: tomorrow 06:00 IST converted to UTC
-    tomorrow_base_keywords = ["tomorrow", "நாளை", "कल", "നാളെ", "రేపు", "કાલે", "ಬೆಳಿಗ್ಗೆ", "उद्या", "কাল", "ଆସନ୍ତାକାଲି"]
-    if any(k in lower_query for k in tomorrow_base_keywords):
-        now_utc = datetime.now(timezone.utc)
-        ist_tz = timezone(timedelta(hours=5, minutes=30))
-        now_ist = now_utc.astimezone(ist_tz)
-        tomorrow_ist_date = (now_ist + timedelta(days=1)).date()
-        tomorrow_0600_ist = datetime.combine(tomorrow_ist_date, dt_time(6, 0), tzinfo=ist_tz)
-        state.target_dt = tomorrow_0600_ist.astimezone(timezone.utc)
+    # Tomorrow intent detection -> Target: tomorrow HH:MM IST (morning 06:00, evening 18:00, etc.) converted to UTC
+    parsed_target_dt = _parse_tomorrow_target_dt(lower_query)
+    if parsed_target_dt is not None:
+        state.target_dt = parsed_target_dt
 
     state.required_agents = list(dict.fromkeys(agents))
 
@@ -330,16 +470,12 @@ async def run_weather_hazard_agent(state: OrchestratorState) -> None:
                 target_dt=state.target_dt,
             )
         else:
-            # Cache-first lookup for current harbour weather
-            cached_weather = marine_cache.get_weather(state.harbour.id, state.vessel_type)
-            if cached_weather:
-                report = cached_weather
-            else:
-                entry = await marine_cache.get_or_refresh_harbour(state.harbour, max_refresh_timeout=12.0)
-                report = (
-                    entry.weather_by_vessel.get(state.vessel_type.value)
-                    or marine_cache.create_fallback_entry(state.harbour).weather_by_vessel[state.vessel_type.value]
-                )
+            # Cache-first lookup matching dashboard-summary path for current harbour weather
+            entry = await marine_cache.get_or_refresh_harbour(state.harbour, max_refresh_timeout=12.0)
+            report = (
+                entry.weather_by_vessel.get(state.vessel_type.value)
+                or marine_cache.create_fallback_entry(state.harbour).weather_by_vessel[state.vessel_type.value]
+            )
     except Exception as e:
         logger.warning("WeatherHazardAgent execution error: %s; falling back to regional baseline.", e)
         state.evidence_gaps.append("Live marine weather telemetry temporarily unreachable; evaluated from regional safety baseline.")
@@ -560,6 +696,81 @@ def _is_harbour_mooring_exempt(geo: Optional[GeofenceAssessment]) -> bool:
     return bool(metrics.get("mooring_exempt") or (metrics.get("is_harbour_mooring") and metrics.get("inside_mpa")))
 
 
+def apply_geofence_safety_floor(
+    safety_status: SafetyLevel,
+    safety_index: int,
+    risk_verdict: str,
+    cb_triggered: bool,
+    geofence: Optional[GeofenceAssessment],
+) -> Tuple[SafetyLevel, int, str, bool, Optional[str]]:
+    """Applies the deterministic geofence and risk-index safety floor shared by chat & dashboard."""
+    verdict_upper = (risk_verdict or "").strip().upper()
+    geo_violation = bool(geofence and (geofence.is_violation or geofence.alert_level == "CRITICAL"))
+    geo_warning = bool(geofence and geofence.alert_level == "WARNING")
+
+    if (
+        cb_triggered
+        or safety_status == SafetyLevel.RED_ALERT
+        or verdict_upper == "EXTREME"
+        or safety_index >= 76
+        or geo_violation
+    ):
+        return (
+            SafetyLevel.RED_ALERT,
+            max(safety_index, 92),
+            "EXTREME",
+            True,
+            get_safety_override_banner("RED_ALERT", "en"),
+        )
+    if (
+        safety_status == SafetyLevel.AMBER
+        or verdict_upper == "HIGH"
+        or safety_index >= 51
+        or geo_warning
+    ):
+        if safety_index >= 51 and verdict_upper in ("", "LOW", "MODERATE"):
+            new_verdict = "HIGH"
+        elif verdict_upper == "LOW":
+            new_verdict = "MODERATE"
+        else:
+            new_verdict = risk_verdict
+        return (
+            SafetyLevel.AMBER,
+            max(safety_index, 35),
+            new_verdict,
+            False,
+            get_safety_override_banner("AMBER", "en"),
+        )
+    return safety_status, safety_index, risk_verdict, False, None
+
+
+def _get_current_harbour_effective_index(state: OrchestratorState) -> Optional[int]:
+    """Return the geofence-floored current dashboard index for state.harbour + state.vessel_type."""
+    if state.harbour is None:
+        return None
+    entry = marine_cache.get_entry(state.harbour.id)
+    if entry is None:
+        return None
+    raw_weather = entry.weather_by_vessel.get(state.vessel_type.value)
+    if raw_weather is None:
+        raw_weather = marine_cache.create_fallback_entry(state.harbour).weather_by_vessel.get(
+            state.vessel_type.value
+        )
+    if raw_weather is None:
+        return None
+    geo = entry.geofence or check_geofence(
+        state.harbour.lon, state.harbour.lat, is_harbour_mooring=True
+    )
+    _, eff_idx, _, _, _ = apply_geofence_safety_floor(
+        raw_weather.safety_status,
+        raw_weather.sea_venture_safety_index,
+        raw_weather.risk_verdict,
+        raw_weather.circuit_breaker_triggered,
+        geo,
+    )
+    return eff_idx
+
+
 def enforce_safety_circuit_breaker(state: OrchestratorState) -> None:
     """
     Deterministic maritime safety guardrail. Intercepts all specialist outputs.
@@ -684,16 +895,23 @@ def enforce_safety_circuit_breaker(state: OrchestratorState) -> None:
         )
 
     # 4. Lock State & Inject Banner
-    if triggered:
+    if triggered or state.sea_venture_safety_index >= 76 or (state.risk_verdict or "").strip().upper() == "EXTREME":
         state.circuit_breaker_triggered = True
         state.safety_status = SafetyLevel.RED_ALERT
         state.sea_venture_safety_index = max(state.sea_venture_safety_index, 92)
         state.risk_verdict = "EXTREME"
         state.safety_override_banner = get_safety_override_banner("RED_ALERT", state.detected_language)
-    elif state.safety_status == SafetyLevel.AMBER or (state.risk_verdict or "").strip().upper() == "HIGH":
+    elif (
+        state.safety_status == SafetyLevel.AMBER
+        or (state.risk_verdict or "").strip().upper() == "HIGH"
+        or state.sea_venture_safety_index >= 51
+    ):
         state.safety_status = SafetyLevel.AMBER
         state.sea_venture_safety_index = max(state.sea_venture_safety_index, 35)
-        if (state.risk_verdict or "").strip().upper() == "LOW":
+        verdict_up = (state.risk_verdict or "").strip().upper()
+        if state.sea_venture_safety_index >= 51 and verdict_up in ("", "LOW", "MODERATE"):
+            state.risk_verdict = "HIGH"
+        elif verdict_up == "LOW":
             state.risk_verdict = "MODERATE"
         state.safety_override_banner = get_safety_override_banner("AMBER", state.detected_language)
 
@@ -868,6 +1086,13 @@ def _verdict_guard_ok(
     if is_non_red and _NON_RED_DIRECTIVE_RE.search(text):
         return False
 
+    is_green_moderate_or_lower = (
+        (status_str == "GREEN" if status_str else True)
+        and expected in ("LOW", "MODERATE")
+    )
+    if not is_green_moderate_or_lower and re.search(r"\ball\s+clear\b", text, flags=re.IGNORECASE):
+        return False
+
     return True
 
 
@@ -898,10 +1123,8 @@ def _build_synthesis_prompts(
         and state.weather_report.evidence_ledger_entry
         and state.weather_report.evidence_ledger_entry.data_mode == "FALLBACK_SNAPSHOT"
     )
-    is_tomorrow_forecast = bool(
-        state.target_dt is not None
-        and state.custom_weather_params is None
-        and not wr_is_fb
+    is_tomorrow_forecast, horizon_title, period_phrase, granularity_note = _describe_forecast_horizon(
+        state, wr_is_fb
     )
 
     system_instruction = (
@@ -909,7 +1132,7 @@ def _build_synthesis_prompts(
         "Your mission: Provide an intelligent, articulate, deeply reasoned, and practically useful response that answers the user's specific query using the full power of your maritime intelligence.\n\n"
         "OPERATIONAL GUIDELINES:\n"
         "1. DIRECT & INTELLIGENT: Directly answer whatever customized, random, or technical question the user asks (e.g., fishing techniques, species behavior, gear precautions, navigation, weather phenomena, engine care, or sea lore) with authentic nautical wisdom and conversational intelligence.\n"
-        "2. ACCURATE GROUNDING: Seamlessly integrate the deterministic oceanographic sensor evidence provided (wave heights, wind gusts, sea state, geofence status, PFZ coordinates) into your explanation without contradicting them. When Forecast Horizon is Tomorrow 06:00 IST, explicitly label the Safety Index as the tomorrow 06:00 IST forecast index (not the current-hour dashboard gauge).\n"
+        "2. ACCURATE GROUNDING: Seamlessly integrate the deterministic oceanographic sensor evidence provided (wave heights, wind gusts, sea state, geofence status, PFZ coordinates) into your explanation without contradicting them. When a specific Forecast Horizon (e.g. Tomorrow 06:00 IST or Tomorrow 18:00 IST) is given, explicitly label the Safety Index with that exact target time (not the current-hour dashboard gauge), and honestly state any daily/baseline granularity limitation noted in the evidence.\n"
         "3. SAFETY FIRST & COMPREHENSIVE REASONING: Only when Safety Status is RED_ALERT, explicitly command the vessel NOT to venture out (use 'CRITICAL MARITIME DIRECTIVE: DO NOT VENTURE' or state that the vessel is 'INSIDE' a restricted boundary/sanctuary) and cite the specific physical hazard (e.g., high waves, cyclone gusts, lightning CAPE, or border proximity). When Safety Status is CAUTION or NORMAL (not RED_ALERT), NEVER issue 'DO NOT VENTURE', 'CRITICAL MARITIME DIRECTIVE', or 'CRITICAL DIRECTIVE' wording and NEVER claim a mooring-exempt harbour jetty is a boundary violation (state clearly that the harbour mooring is sanctuary-adjacent and mooring-exempt, with caution advised offshore). Crucially, even when issuing a safety suspension, DO NOT ignore the user's specific informational or educational questions: thoroughly explain any requested concept (e.g., Kallakkadal swell, species behavior, gear precautions, nautical lore) while explaining why current conditions require remaining in harbour.\n"
         "4. PRODUCTIVITY DIAGNOSTICS: If a productivity decline is detected, explain the biological or oceanographic mechanism (e.g., Marine Heatwave, Thermocline Stratification, HAB Hypoxia) clearly with remediation advice.\n"
         f"5. LANGUAGE FLUENCY: Respond naturally, warmly, and fluently in {lang_name}.\n"
@@ -928,10 +1151,12 @@ def _build_synthesis_prompts(
         safety_status_line = "NORMAL (not RED_ALERT; do not write DO NOT VENTURE or CRITICAL directive)"
 
     horizon_line = (
-        f"Forecast Horizon: Tomorrow 06:00 IST Forecast (explicitly label Safety Index {state.sea_venture_safety_index}/100 as the tomorrow 06:00 IST forecast index)\n"
+        f"Forecast Horizon: {horizon_title} Forecast ({period_phrase}; explicitly label Safety Index {state.sea_venture_safety_index}/100 as the {horizon_title} forecast index)\n"
         if is_tomorrow_forecast
-        else ""
+        else (f"Forecast Horizon Note: {granularity_note}\n" if granularity_note else "")
     )
+    if is_tomorrow_forecast and granularity_note:
+        horizon_line += f"Forecast Granularity Note: {granularity_note}\n"
 
     evidence_text = "\n".join(f"- {e}" for e in evidence)
     user_prompt = (
@@ -971,6 +1196,7 @@ async def _call_nugen_synthesis(
     attempt_budget = min(
         max_synthesis_budget,
         NUGEN_SYNTHESIS_BUDGET_SECONDS,
+        NUGEN_ATTEMPT_CAP_SECONDS,
         SYNTHESIS_ATTEMPT_CAP_SECONDS,
     )
     if attempt_budget <= 0.0:
@@ -1182,7 +1408,14 @@ async def _call_gemini_synthesis(
 
     client = _get_gemini_client()
     synthesis_start = time.perf_counter()
-    per_model_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
+    effective_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
+    primary_cap = min(effective_cap, GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS)
+    lite_reserve = min(GEMINI_LITE_RESERVE_SECONDS, effective_cap)
+    lite_cap = (
+        effective_cap
+        if SYNTHESIS_ATTEMPT_CAP_SECONDS < 4.0
+        else min(GEMINI_SYNTHESIS_BUDGET_SECONDS, GEMINI_LITE_ATTEMPT_CAP_SECONDS)
+    )
 
     for idx, model in enumerate(active_models):
         time_elapsed = time.perf_counter() - synthesis_start
@@ -1198,7 +1431,14 @@ async def _call_gemini_synthesis(
             logger.warning("Synthesis budget (%.1fs) spent; stopping model cascade.", max_synthesis_budget)
             break
 
-        per_model_timeout = min(per_model_cap, time_remaining)
+        has_more_fallbacks = idx < len(active_models) - 1
+        if has_more_fallbacks:
+            if time_remaining > lite_reserve and (time_remaining - lite_reserve) >= MIN_SYNTHESIS_RETRY_BUDGET_SECONDS:
+                per_model_timeout = min(primary_cap, time_remaining - lite_reserve)
+            else:
+                per_model_timeout = min(primary_cap, time_remaining)
+        else:
+            per_model_timeout = min(lite_cap, time_remaining)
         state.models_attempted.append(model)
 
         try:
@@ -1361,21 +1601,19 @@ async def synthesize_response(
             f"and Live Open-Meteo Marine telemetry."
         )
 
-    is_tomorrow_forecast = bool(
-        state.target_dt is not None
-        and state.custom_weather_params is None
-        and not weather_is_fallback
+    is_tomorrow_forecast, horizon_title, period_phrase, granularity_note = _describe_forecast_horizon(
+        state, weather_is_fallback
     )
-    current_cached_weather = (
-        marine_cache.get_weather(state.harbour.id, state.vessel_type)
-        if (is_tomorrow_forecast and state.harbour is not None)
+    current_harbour_index = (
+        _get_current_harbour_effective_index(state)
+        if (is_tomorrow_forecast or granularity_note is not None)
         else None
     )
 
     if state.weather_report:
         wr = state.weather_report
         obs_prefix = (
-            "Weather & Marine Observation (Tomorrow 06:00 IST Forecast)"
+            f"Weather & Marine Observation ({horizon_title} Forecast)"
             if is_tomorrow_forecast
             else "Weather & Marine Observation"
         )
@@ -1386,18 +1624,19 @@ async def synthesize_response(
         )
         if is_tomorrow_forecast:
             horizon_note = (
-                f"Forecast Horizon Note: Tomorrow 06:00 IST Forecast Safety Index is "
+                f"Forecast Horizon Note: {horizon_title} Forecast Safety Index is "
                 f"{state.sea_venture_safety_index}/100 ({state.risk_verdict} Risk)"
             )
             if (
-                current_cached_weather is not None
-                and current_cached_weather.sea_venture_safety_index != state.sea_venture_safety_index
+                current_harbour_index is not None
+                and current_harbour_index != state.sea_venture_safety_index
             ):
                 horizon_note += (
-                    f" (current harbour dashboard index: "
-                    f"{current_cached_weather.sea_venture_safety_index}/100)"
+                    f" (current harbour dashboard index: {current_harbour_index}/100)"
                 )
             evidence.append(horizon_note + ".")
+        if granularity_note:
+            evidence.append(f"Forecast Granularity Note: {granularity_note}")
 
     if state.pfz_report and state.pfz_report.top_recommendation:
         top = state.pfz_report.top_recommendation
@@ -1447,9 +1686,15 @@ async def synthesize_response(
 
     # 2. Localized Direct Recommendation
     verdict_upper = (state.risk_verdict or "").strip().upper()
-    is_red_template = state.safety_status == SafetyLevel.RED_ALERT or verdict_upper == "EXTREME"
+    is_red_template = (
+        state.safety_status == SafetyLevel.RED_ALERT
+        or verdict_upper == "EXTREME"
+        or state.sea_venture_safety_index >= 76
+    )
     is_amber_template = (not is_red_template) and (
-        state.safety_status == SafetyLevel.AMBER or verdict_upper == "HIGH"
+        state.safety_status == SafetyLevel.AMBER
+        or verdict_upper == "HIGH"
+        or state.sea_venture_safety_index >= 51
     )
 
     # TAMIL
@@ -1574,18 +1819,16 @@ async def synthesize_response(
     # ENGLISH DEFAULT
     else:
         horizon_index_note = (
-            f"Tomorrow 06:00 IST Forecast Safety Index: {state.sea_venture_safety_index}/100"
+            f"{horizon_title} Forecast Safety Index: {state.sea_venture_safety_index}/100"
             if is_tomorrow_forecast
             else f"Safety Index: {state.sea_venture_safety_index}/100"
         )
         if (
             is_tomorrow_forecast
-            and current_cached_weather is not None
-            and current_cached_weather.sea_venture_safety_index != state.sea_venture_safety_index
+            and current_harbour_index is not None
+            and current_harbour_index != state.sea_venture_safety_index
         ):
-            horizon_index_note += (
-                f" (current harbour index: {current_cached_weather.sea_venture_safety_index}/100)"
-            )
+            horizon_index_note += f" (current harbour index: {current_harbour_index}/100)"
 
         if is_red_template:
             rec = (
@@ -1604,7 +1847,7 @@ async def synthesize_response(
                 detail_parts.extend(state.override_reasons)
             detail_str = " ".join(detail_parts).strip()
             heading = (
-                f"MARITIME CAUTION: Heightened sea conditions or boundary approach forecast for tomorrow (06:00 IST) at {state.harbour.name} "
+                f"MARITIME CAUTION: Heightened sea conditions or boundary approach forecast for {period_phrase} at {state.harbour.name} "
                 if is_tomorrow_forecast
                 else f"MARITIME CAUTION: Heightened sea conditions or boundary approach observed for {state.harbour.name} "
             )
@@ -1616,7 +1859,7 @@ async def synthesize_response(
         else:
             if is_tomorrow_forecast:
                 rec = (
-                    f"ALL CLEAR: Sea state and atmospheric conditions forecast for tomorrow (06:00 IST) off "
+                    f"ALL CLEAR: Sea state and atmospheric conditions forecast for {period_phrase} off "
                     f"{state.harbour.name} are favorable for {state.vessel_type.value} operations "
                     f"({state.risk_verdict} Risk, {horizon_index_note})."
                 )
@@ -1660,9 +1903,11 @@ async def synthesize_response(
 
     if is_tomorrow_forecast and lang != "en":
         rec += (
-            f"\n\n[Tomorrow 06:00 IST Forecast Safety Index: {state.sea_venture_safety_index}/100 "
+            f"\n\n[{horizon_title} Forecast Safety Index: {state.sea_venture_safety_index}/100 "
             f"({state.risk_verdict} Risk)]"
         )
+    if granularity_note:
+        rec += f"\n\n[Forecast Granularity: {granularity_note}]"
 
     if pfz_is_fallback or weather_is_fallback or weather_is_partial_live:
         fallback_notes = {
@@ -1715,13 +1960,28 @@ async def synthesize_response(
     global _NUGEN_COOLDOWN_UNTIL
 
     try:
+        active_gemini_models = _get_active_gemini_models() if GEMINI_API_KEY else []
         if NUGEN_API_KEY and NUGEN_MODEL_ID:
             if time.time() < _NUGEN_COOLDOWN_UNTIL:
                 logger.info("Nugen API in 120s cooldown period; skipping Nugen synthesis.")
             else:
                 remaining_for_nugen = stage_budget - (time.perf_counter() - t_start)
-                nugen_cap = min(NUGEN_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
-                nugen_budget = min(nugen_cap, remaining_for_nugen)
+                nugen_cap = min(
+                    NUGEN_SYNTHESIS_BUDGET_SECONDS,
+                    NUGEN_ATTEMPT_CAP_SECONDS,
+                    SYNTHESIS_ATTEMPT_CAP_SECONDS,
+                )
+                # Reserve >= GEMINI_LITE_RESERVE_SECONDS for lite when lite fallback is active and stage allows
+                has_lite_fallback = any("lite" in m for m in active_gemini_models)
+                lite_reserve = (
+                    min(GEMINI_LITE_RESERVE_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
+                    if has_lite_fallback
+                    else 0.0
+                )
+                if lite_reserve > 0.0 and remaining_for_nugen > lite_reserve:
+                    nugen_budget = min(nugen_cap, remaining_for_nugen - lite_reserve)
+                else:
+                    nugen_budget = min(nugen_cap, remaining_for_nugen)
                 if nugen_budget > 0.0:
                     nugen_attempted = True
                     try:
@@ -1778,9 +2038,7 @@ async def synthesize_response(
                         state.synthesis_mode = "template_fallback"
                         state.synthesis_model = None
                     else:
-                        per_model_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
-                        desired_gemini_budget = len(active_gemini_models) * per_model_cap
-                        gemini_budget = min(desired_gemini_budget, remaining_for_gemini)
+                        gemini_budget = remaining_for_gemini
                         if gemini_budget > 0.0:
                             try:
                                 gemini_text = await asyncio.wait_for(

@@ -45,6 +45,8 @@ export default function App() {
   const [lastUpdatedTime, setLastUpdatedTime] = useState('');
   const lastLiveSummaryRef = useRef({});
   const activeSummaryKeyRef = useRef('');
+  const fallbackRetryTimerRef = useRef(null);
+  const fallbackRetryCountRef = useRef(0);
   const [provenanceInfo, setProvenanceInfo] = useState({
     weather_data_mode: 'LIVE',
     pfz_data_mode: 'LIVE_SATELLITE',
@@ -160,6 +162,10 @@ export default function App() {
   // 3. Fetch Dashboard Summary whenever harbour or vessel type changes
   const fetchDashboardSummary = useCallback(async (harbourId, vessel) => {
     if (!currentUser) return;
+    if (fallbackRetryTimerRef.current) {
+      clearTimeout(fallbackRetryTimerRef.current);
+      fallbackRetryTimerRef.current = null;
+    }
     const summaryKey = `${harbourId}|${vessel}`;
     try {
       const res = await fetch(
@@ -172,9 +178,22 @@ export default function App() {
           return;
         }
         const incomingIsFallback = data.weather_data_mode === 'FALLBACK_SNAPSHOT';
+        const needsWarmRetry =
+          incomingIsFallback || data.pfz_data_mode === 'FALLBACK_SNAPSHOT';
         const prevLiveForKey = lastLiveSummaryRef.current[summaryKey] || null;
         const currentIsLiveForKey =
           prevLiveForKey !== null && prevLiveForKey.weather_data_mode !== 'FALLBACK_SNAPSHOT';
+
+        if (needsWarmRetry && fallbackRetryCountRef.current < 3) {
+          fallbackRetryCountRef.current += 1;
+          fallbackRetryTimerRef.current = setTimeout(() => {
+            if (activeSummaryKeyRef.current === summaryKey) {
+              fetchDashboardSummary(harbourId, vessel);
+            }
+          }, 4000);
+        } else if (!needsWarmRetry) {
+          fallbackRetryCountRef.current = 0;
+        }
 
         // When a new summary arrives whose weather_data_mode is FALLBACK_SNAPSHOT
         // while this exact harbour+vessel already has LIVE data cached, keep displaying
@@ -247,13 +266,24 @@ export default function App() {
   useEffect(() => {
     if (!selectedHarbour || !currentUser) return;
     activeSummaryKeyRef.current = `${selectedHarbour.id}|${vesselType}`;
+    fallbackRetryCountRef.current = 0;
+    if (fallbackRetryTimerRef.current) {
+      clearTimeout(fallbackRetryTimerRef.current);
+      fallbackRetryTimerRef.current = null;
+    }
     setRefreshDegraded(false);
     setRefreshFailed(false);
     fetchDashboardSummary(selectedHarbour.id, vesselType);
     const interval = setInterval(() => {
       fetchDashboardSummary(selectedHarbour.id, vesselType);
     }, 120000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      if (fallbackRetryTimerRef.current) {
+        clearTimeout(fallbackRetryTimerRef.current);
+        fallbackRetryTimerRef.current = null;
+      }
+    };
   }, [selectedHarbour, vesselType, fetchDashboardSummary, currentUser]);
 
   // 4. Handle User Chat Query
@@ -319,8 +349,28 @@ export default function App() {
       };
       setMessages((prev) => [...prev, agentMsg]);
 
-      setSafetyStatus(data.safety_status);
-      setSafetyOverrideBanner(data.safety_override_banner);
+      const isTomorrowChat =
+        typeof data.recommendation === 'string' &&
+        (data.recommendation.includes('Tomorrow ') ||
+          (Array.isArray(data.evidence_and_reasoning) &&
+            data.evidence_and_reasoning.some((e) => e.includes('Forecast Horizon Note:'))));
+
+      // Keep current-harbour breaker & banner consistent with the dashboard gauge on tomorrow forecasts
+      if (!isTomorrowChat) {
+        setSafetyStatus(data.safety_status);
+        setSafetyOverrideBanner(data.safety_override_banner);
+      }
+
+      if (
+        payload.harbour_id === selectedHarbour?.id &&
+        payload.vessel_type === vesselType &&
+        data.weather_data_mode &&
+        data.weather_data_mode !== 'FALLBACK_SNAPSHOT' &&
+        (liveWeather?.provenance?.metrics?.is_fallback ||
+          provenanceInfo.weather_data_mode === 'FALLBACK_SNAPSHOT')
+      ) {
+        fetchDashboardSummary(selectedHarbour.id, vesselType);
+      }
 
       if (data.map_payload && data.map_payload.features && data.map_payload.features.length > 0) {
         setMapPayload(data.map_payload);
@@ -383,6 +433,8 @@ export default function App() {
       />
     );
   }
+
+  const gaugeSafetyStatus = liveWeather?.safety_status || safetyStatus;
 
   return (
     <div
@@ -488,19 +540,19 @@ export default function App() {
           {/* Luminous High Dynamic Range Breaker Status Indicator */}
           <div
             className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium tracking-[-0.01em] transition-all ${
-              safetyStatus === 'RED_ALERT'
+              gaugeSafetyStatus === 'RED_ALERT'
                 ? 'xdr-jewel-red'
-                : safetyStatus === 'AMBER'
+                : gaugeSafetyStatus === 'AMBER'
                 ? 'xdr-jewel-amber'
                 : 'xdr-jewel-emerald'
             }`}
           >
-            {safetyStatus === 'RED_ALERT' ? (
+            {gaugeSafetyStatus === 'RED_ALERT' ? (
               <ShieldAlert className="w-3.5 h-3.5 text-current" />
             ) : (
               <ShieldCheck className="w-3.5 h-3.5 text-current" />
             )}
-            <span>Breaker: {safetyStatus.replace('_', ' ')}</span>
+            <span>Breaker: {gaugeSafetyStatus.replace('_', ' ')}</span>
           </div>
         </div>
 
@@ -667,7 +719,7 @@ export default function App() {
         >
           <div className="relative">
             <Radio className="w-4 h-4" />
-            {safetyStatus === 'RED_ALERT' && (
+            {gaugeSafetyStatus === 'RED_ALERT' && (
               <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-red-500 animate-pulse" />
             )}
           </div>

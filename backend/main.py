@@ -37,8 +37,7 @@ from backend.rate_limiter import get_real_client_ip, limiter
 # Prevent duplicate route limit accumulation across module reloads or worker init
 if hasattr(limiter, "_route_limits"):
     limiter._route_limits.clear()
-from backend.agents.orchestrator import run_orchestrator
-from backend.agents.prompts import get_safety_override_banner
+from backend.agents.orchestrator import apply_geofence_safety_floor, run_orchestrator
 from backend.config import (
     AI_CACHE_TTL_SECONDS,
     AI_DAILY_BUDGET,
@@ -456,35 +455,13 @@ def _apply_geofence_safety_floor(
     geofence: GeofenceAssessment,
 ) -> Tuple[SafetyLevel, int, str, bool, Optional[str]]:
     """Applies the same deterministic geofence safety floor as SafetyCircuitBreaker."""
-    verdict_upper = (risk_verdict or "").strip().upper()
-    if (
-        cb_triggered
-        or safety_status == SafetyLevel.RED_ALERT
-        or verdict_upper == "EXTREME"
-        or geofence.is_violation
-        or geofence.alert_level == "CRITICAL"
-    ):
-        return (
-            SafetyLevel.RED_ALERT,
-            max(safety_index, 92),
-            "EXTREME",
-            True,
-            get_safety_override_banner("RED_ALERT", "en"),
-        )
-    if (
-        safety_status == SafetyLevel.AMBER
-        or verdict_upper == "HIGH"
-        or geofence.alert_level == "WARNING"
-    ):
-        new_verdict = "MODERATE" if verdict_upper == "LOW" else risk_verdict
-        return (
-            SafetyLevel.AMBER,
-            max(safety_index, 35),
-            new_verdict,
-            False,
-            get_safety_override_banner("AMBER", "en"),
-        )
-    return safety_status, safety_index, risk_verdict, False, None
+    return apply_geofence_safety_floor(
+        safety_status,
+        safety_index,
+        risk_verdict,
+        cb_triggered,
+        geofence,
+    )
 
 
 def _weather_with_geofence_floor(
