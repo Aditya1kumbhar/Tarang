@@ -202,20 +202,47 @@ class SQLiteSharedStorage(Storage):
 # ==============================================================================
 # RATE LIMITER FACTORY
 # ==============================================================================
+def _get_web_concurrency() -> int:
+    """Returns configured Uvicorn worker count, defaulting to 1."""
+    raw = (os.getenv("WEB_CONCURRENCY") or "").strip()
+    if not raw:
+        return 1
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
 def create_rate_limiter() -> Limiter:
     """
-    Initializes a production rate limiter with multi-worker shared storage.
-    If REDIS_URL is provided, Redis is used.
-    Otherwise, WAL-mode SQLite shared storage is used across all Uvicorn processes.
+    Initializes a production rate limiter.
+    - If REDIS_URL (or RATE_LIMIT_REDIS_URL) is provided, Redis shared storage is used.
+    - If WEB_CONCURRENCY == 1 (single-worker default, e.g. Render free tier),
+      in-memory storage is used for rate limits and the daily AI budget counter
+      to avoid per-request synchronous SQLite blocking on the event loop.
+    - If WEB_CONCURRENCY > 1 without Redis, WAL-mode SQLite shared storage is
+      used across Uvicorn worker processes.
     """
-    redis_url = os.getenv("REDIS_URL") or os.getenv("RATE_LIMIT_REDIS_URL")
+    redis_url = (os.getenv("REDIS_URL") or os.getenv("RATE_LIMIT_REDIS_URL") or "").strip()
+    web_concurrency = _get_web_concurrency()
+
     if redis_url:
         storage_uri = redis_url
         logger.info("Using Redis shared storage for rate limiting: %s", redis_url.split("@")[-1])
+    elif web_concurrency <= 1:
+        storage_uri = "memory://"
+        logger.info(
+            "Using in-memory storage for rate limiting and daily AI budget (WEB_CONCURRENCY=%d).",
+            web_concurrency,
+        )
     else:
         db_path = os.getenv("RATE_LIMIT_DB_PATH", "backend/data/rate_limit_shared.db")
         storage_uri = f"sqlite:///{db_path}"
-        logger.info("Using SQLite WAL-mode shared storage across Uvicorn workers: %s", db_path)
+        logger.info(
+            "Using SQLite WAL-mode shared storage across %d Uvicorn workers: %s",
+            web_concurrency,
+            db_path,
+        )
 
     return Limiter(
         key_func=get_real_client_ip,

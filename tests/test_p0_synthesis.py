@@ -46,8 +46,10 @@ def _make_state() -> OrchestratorState:
 @pytest.fixture(autouse=True)
 def reset_gemini_cooldown():
     orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
     yield
     orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
 
 
 def test_config_nugen_fallback_base_url_and_gemini_default(monkeypatch):
@@ -134,12 +136,14 @@ async def test_nugen_logs_non_200_and_httpx_timeout_at_warning(caplog):
         assert any("502" in m and ("E" * 200) in m and ("E" * 201) not in m for m in warn_msgs)
 
         caplog.clear()
+        orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
         mock_post.side_effect = httpx.ReadTimeout("read timed out")
         res_to = await orchestrator._call_nugen_synthesis(state, ["Evidence 1"])
         assert res_to is None
         assert any(r.levelno == logging.WARNING and "timed out" in r.message for r in caplog.records)
 
         caplog.clear()
+        orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
         mock_post.side_effect = RuntimeError("unexpected connection reset")
         res_err = await orchestrator._call_nugen_synthesis(state, ["Evidence 1"])
         assert res_err is None

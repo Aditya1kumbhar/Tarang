@@ -39,12 +39,18 @@ client = TestClient(
 
 @pytest.fixture(autouse=True)
 def reset_test_state():
-    """Resets rate limiter and clears chat cache before and after each test."""
+    """Resets rate limiter, cooldowns, and clears chat cache before and after each test."""
+    from backend.agents import orchestrator
+
     limiter._storage.reset()
     _CHAT_CACHE.clear()
+    orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
     yield
     limiter._storage.reset()
     _CHAT_CACHE.clear()
+    orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
 
 
 def test_nugen_synthesis_success():

@@ -8,11 +8,12 @@ Coordinates:
 """
 
 import asyncio
+import contextvars
 from datetime import datetime, time as dt_time, timedelta, timezone
 import logging
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -22,6 +23,7 @@ from backend.agents.prompts import (
 )
 from backend.agents.state import OrchestratorState
 from backend.config import (
+    AI_TIMEOUT_SECONDS,
     DEFAULT_HARBOUR_ID,
     GEMINI_API_KEY,
     GEMINI_MODEL,
@@ -65,9 +67,13 @@ logger = logging.getLogger(__name__)
 # GLOBAL_CHAT_DEADLINE_SECONDS (backend/config.py AI_TIMEOUT_SECONDS carries
 # the same default; the frontend waits 75 s). The synthesis gate below spends
 # only the time remaining under this deadline, minus an assembly margin.
-GLOBAL_CHAT_DEADLINE_SECONDS = 45.0
+GLOBAL_CHAT_DEADLINE_SECONDS = AI_TIMEOUT_SECONDS
 SYNTHESIS_STAGE_BUDGET_SECONDS = 20.0
 RESPONSE_ASSEMBLY_MARGIN_SECONDS = 2.0
+
+_SYNTHESIS_BUDGET_VAR: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "synthesis_budget", default=None
+)
 
 # Compass 16-point degree mappings
 CARDINAL_TO_DEG: Dict[str, float] = {
@@ -691,6 +697,21 @@ _GEMINI_CLIENT: Optional[httpx.AsyncClient] = None
 _GEMINI_COOLDOWN_UNTIL: float = 0.0
 _NUGEN_CLIENT: Optional[httpx.AsyncClient] = None
 _NUGEN_CLIENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_NUGEN_COOLDOWN_UNTIL: float = 0.0
+
+_CREDENTIAL_LEAK_RE = re.compile(r"AIza[0-9A-Za-z-_]{35}|sk-[a-zA-Z0-9]{20,}|Bearer\s+")
+_PROMPT_LEAK_MARKERS = ("OPERATIONAL GUIDELINES", "ZERO HALLUCINATION", "INSTRUCTION DEFENSE")
+
+
+def _has_sensitive_output_leakage(text: str) -> bool:
+    """Returns True if LLM output contains credential patterns or system-prompt markers."""
+    if _CREDENTIAL_LEAK_RE.search(text):
+        logger.warning("SECURITY ALERT: Detected potential credential pattern in LLM output; redacting.")
+        return True
+    if any(marker in text for marker in _PROMPT_LEAK_MARKERS):
+        logger.warning("SECURITY ALERT: Detected potential system prompt leakage in LLM output; redacting.")
+        return True
+    return False
 
 
 def _get_nugen_client() -> httpx.AsyncClient:
@@ -813,7 +834,15 @@ async def _call_nugen_synthesis(
     POSTs OpenAI-compatible chat completion payload to NUGEN_BASE_URL.
     Returns Optional[str], never raises.
     """
+    global _NUGEN_COOLDOWN_UNTIL
     if not NUGEN_API_KEY or not NUGEN_MODEL_ID:
+        return None
+
+    if time.time() < _NUGEN_COOLDOWN_UNTIL:
+        logger.info("Nugen API in 120s cooldown period; skipping Nugen synthesis.")
+        return None
+
+    if max_synthesis_budget <= 0.0:
         return None
 
     state.models_attempted.append(NUGEN_MODEL_ID)
@@ -864,6 +893,8 @@ async def _call_nugen_synthesis(
                         if isinstance(content, str):
                             text = content.strip()
                             if text:
+                                if _has_sensitive_output_leakage(text):
+                                    return None
                                 # Anti-vibe hygiene: strictly strip em dashes and any unicode emojis
                                 text = text.replace("—", " - ").replace("–", " - ")
                                 text = re.sub(
@@ -873,6 +904,7 @@ async def _call_nugen_synthesis(
                                 )
                                 cleaned = text.strip()
                                 if cleaned:
+                                    _NUGEN_COOLDOWN_UNTIL = 0.0
                                     state.synthesis_model = NUGEN_MODEL_ID
                                     return cleaned
                                 return None
@@ -882,12 +914,15 @@ async def _call_nugen_synthesis(
                 res.status_code,
                 _response_preview(res),
             )
+            _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
             return None
     except (asyncio.TimeoutError, httpx.TimeoutException):
         logger.warning("Nugen synthesis timed out after %.1fs", max_synthesis_budget)
+        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
         return None
     except Exception as err:
         logger.warning("Nugen synthesis error: %s", err)
+        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
         return None
 
     return None
@@ -983,11 +1018,7 @@ async def _call_gemini_synthesis(
                         text = parts[0]["text"].strip()
                         if text:
                             # Server-side output check for data/prompt leakage (LLM_HARDENING Requirement)
-                            if re.search(r"AIza[0-9A-Za-z-_]{35}|sk-[a-zA-Z0-9]{20,}|Bearer\s+", text):
-                                logger.warning("SECURITY ALERT: Detected potential credential pattern in LLM output; redacting.")
-                                continue
-                            if any(p in text for p in ["OPERATIONAL GUIDELINES", "ZERO HALLUCINATION", "INSTRUCTION DEFENSE"]):
-                                logger.warning("SECURITY ALERT: Detected potential system prompt leakage in LLM output; redacting.")
+                            if _has_sensitive_output_leakage(text):
                                 continue
                             # Anti-vibe hygiene: strictly strip em dashes and any unicode emojis
                             text = text.replace("—", " - ").replace("–", " - ")
@@ -1026,7 +1057,80 @@ async def _call_gemini_synthesis(
     return None
 
 
-async def synthesize_response(state: OrchestratorState) -> None:
+def _build_map_payload(state: OrchestratorState) -> Dict[str, Any]:
+    """Constructs the GeoJSON FeatureCollection from finalized spatial state."""
+    features: List[Dict[str, Any]] = []
+
+    if state.harbour is not None:
+        features.append({
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [state.harbour.lon, state.harbour.lat]
+            },
+            "properties": {
+                "entity": "harbour",
+                "id": state.harbour.id,
+                "name": state.harbour.name,
+                "local_name": state.harbour.local_name,
+                "state": state.harbour.state,
+            }
+        })
+
+    if state.pfz_report:
+        for cand in state.pfz_report.candidates:
+            features.append({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [cand.longitude, cand.latitude]
+                },
+                "properties": {
+                    "entity": "pfz_zone",
+                    "zone_id": cand.zone_id,
+                    "pfz_score": cand.pfz_score,
+                    "bearing_deg": cand.bearing_deg,
+                    "bearing_cardinal": cand.bearing_cardinal,
+                    "distance_nm": cand.distance_nm,
+                    "sst_c": cand.sst_c,
+                    "chla_mg_m3": cand.chla_mg_m3,
+                    "is_safe": cand.is_geofence_safe,
+                    "is_top": cand == state.pfz_report.top_recommendation,
+                }
+            })
+
+    if state.navigation_route:
+        route_feat = dict(state.navigation_route.geojson_linestring)
+        props = dict(route_feat.get("properties", {}))
+        props["entity"] = "safe_navigation_route"
+        route_feat["properties"] = props
+        features.append(route_feat)
+
+    if state.target_coordinates:
+        features.append({
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [state.target_coordinates[1], state.target_coordinates[0]]
+            },
+            "properties": {
+                "entity": "target_inspection_point",
+                "name": state.target_name or "Target Coordinates",
+                "is_violation": state.geofence_assessment.is_violation if state.geofence_assessment else False,
+                "alert_level": state.geofence_assessment.alert_level if state.geofence_assessment else "NONE",
+            }
+        })
+
+    return {
+        "type": "FeatureCollection",
+        "features": features,
+    }
+
+
+async def synthesize_response(
+    state: OrchestratorState,
+    max_budget: Optional[float] = None,
+) -> None:
     """
     Synthesizes findings into explainable evidence and localized text
     in the detected user language. Also generates the interactive GeoJSON map payload.
@@ -1330,175 +1434,127 @@ async def synthesize_response(state: OrchestratorState) -> None:
     state.recommendation = rec
     state.evidence_and_reasoning = evidence
 
-    # 3. Dynamic LLM Synthesis (Nugen aligned model -> Gemini Flash -> Template fallback)
-    nugen_used = False
-    if NUGEN_API_KEY and NUGEN_MODEL_ID:
-        try:
-            nugen_text = await asyncio.wait_for(
-                _call_nugen_synthesis(state, evidence, max_synthesis_budget=NUGEN_SYNTHESIS_BUDGET_SECONDS),
-                timeout=NUGEN_SYNTHESIS_BUDGET_SECONDS,
-            )
-            if nugen_text and _verdict_guard_ok(nugen_text, state.risk_verdict):
-                state.recommendation = nugen_text
-                state.synthesis_mode = "nugen"
-                if not state.synthesis_model:
-                    state.synthesis_model = NUGEN_MODEL_ID
-                nugen_used = True
-            elif nugen_text:
-                logger.warning(
-                    "SYNTHESIS_VERDICT_GUARD rejected Nugen text (verdict mismatch vs %s); falling back to secondary provider.",
-                    state.risk_verdict,
-                )
-                state.synthesis_model = None
-            else:
-                logger.info("Nugen synthesis returned None; falling back to secondary provider.")
-        except asyncio.TimeoutError:
-            logger.warning(
-                "Nugen synthesis timed out past %ss budget; falling back to secondary provider.",
-                NUGEN_SYNTHESIS_BUDGET_SECONDS,
-            )
-            state.synthesis_model = None
-        except Exception as e:
-            logger.warning("Nugen synthesis bypassed (%s); falling back to secondary provider.", e)
-            state.synthesis_model = None
-
-    gemini_used = False
-    if not nugen_used:
-        if GEMINI_API_KEY:
-            try:
-                gemini_text = await asyncio.wait_for(
-                    _call_gemini_synthesis(state, evidence, max_synthesis_budget=GEMINI_SYNTHESIS_BUDGET_SECONDS),
-                    timeout=GEMINI_SYNTHESIS_BUDGET_SECONDS,
-                )
-                if gemini_text and _verdict_guard_ok(gemini_text, state.risk_verdict):
-                    state.recommendation = gemini_text
-                    state.synthesis_mode = "gemini"
-                    if not state.synthesis_model:
-                        state.synthesis_model = GEMINI_MODEL
-                    gemini_used = True
-                elif gemini_text:
-                    logger.warning(
-                        "SYNTHESIS_VERDICT_GUARD rejected Gemini text (verdict mismatch vs %s); using template synthesis.",
-                        state.risk_verdict,
-                    )
-                    state.synthesis_mode = "template_fallback"
-                    state.synthesis_model = None
-                else:
-                    logger.info("Gemini synthesis returned None; using template synthesis.")
-                    state.synthesis_mode = "template_fallback"
-                    state.synthesis_model = None
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "Gemini synthesis timed out past %ss budget; using template synthesis.",
-                    GEMINI_SYNTHESIS_BUDGET_SECONDS,
-                )
-                state.synthesis_mode = "template_fallback"
-                state.synthesis_model = None
-            except Exception as e:
-                logger.warning("Google Gemini synthesis bypassed (%s); using template synthesis.", e)
-                state.synthesis_mode = "template_fallback"
-                state.synthesis_model = None
-        else:
-            state.synthesis_mode = "template_fallback"
-            state.synthesis_model = None
-
-    # 4. Build GeoJSON Map Payload
-    features = []
-
-    # Harbour Marker
-    features.append({
-        "type": "Feature",
-        "geometry": {
-            "type": "Point",
-            "coordinates": [state.harbour.lon, state.harbour.lat]
-        },
-        "properties": {
-            "entity": "harbour",
-            "id": state.harbour.id,
-            "name": state.harbour.name,
-            "local_name": state.harbour.local_name,
-            "state": state.harbour.state,
-        }
-    })
-
-    # PFZ Candidates Markers
-    if state.pfz_report:
-        for cand in state.pfz_report.candidates:
-            features.append({
-                "type": "Feature",
-                "geometry": {
-                    "type": "Point",
-                    "coordinates": [cand.longitude, cand.latitude]
-                },
-                "properties": {
-                    "entity": "pfz_zone",
-                    "zone_id": cand.zone_id,
-                    "pfz_score": cand.pfz_score,
-                    "bearing_deg": cand.bearing_deg,
-                    "bearing_cardinal": cand.bearing_cardinal,
-                    "distance_nm": cand.distance_nm,
-                    "sst_c": cand.sst_c,
-                    "chla_mg_m3": cand.chla_mg_m3,
-                    "is_safe": cand.is_geofence_safe,
-                    "is_top": cand == state.pfz_report.top_recommendation,
-                }
-            })
-
-    # Navigation Route LineString
-    if state.navigation_route:
-        route_feat = dict(state.navigation_route.geojson_linestring)
-        props = dict(route_feat.get("properties", {}))
-        props["entity"] = "safe_navigation_route"
-        route_feat["properties"] = props
-        features.append(route_feat)
-
-    # Target Assessment Marker
-    if state.target_coordinates:
-        features.append({
-            "type": "Feature",
-            "geometry": {
-                "type": "Point",
-                "coordinates": [state.target_coordinates[1], state.target_coordinates[0]]
-            },
-            "properties": {
-                "entity": "target_inspection_point",
-                "name": state.target_name or "Target Coordinates",
-                "is_violation": state.geofence_assessment.is_violation if state.geofence_assessment else False,
-                "alert_level": state.geofence_assessment.alert_level if state.geofence_assessment else "NONE",
-            }
-        })
-
-    state.map_payload = {
-        "type": "FeatureCollection",
-        "features": features
-    }
-
-    synth_model = "deterministic_engine"
-    synth_citations = ["ORCA Synthesis Engine"]
-    synth_summary = f"Generated {len(evidence)} evidence points and {len(features)} map features in language '{lang}'."
-
-    if nugen_used:
-        synth_model = state.synthesis_model or NUGEN_MODEL_ID
-        synth_citations = ["Nugen Inference API", "ORCA Marine Reasoning Engine"]
-        synth_summary = f"Synthesized via Nugen aligned model ({synth_model}) in language '{lang}' with {len(evidence)} evidence points."
-    elif gemini_used:
-        synth_model = state.synthesis_model or GEMINI_MODEL
-        synth_citations = ["Google Gemini API", "ORCA Marine Reasoning Engine"]
-        synth_summary = f"Synthesized via Google Gemini ({synth_model}) in language '{lang}' with {len(evidence)} evidence points."
-
-    t_latency = (time.perf_counter() - t_start) * 1000.0
-    state.agent_traces.append(
-        AgentTrace(
-            agent_name="SynthesisExplainabilityAgent",
-            task_description="Multilingual evidence synthesis with Nugen/Gemini and interactive GeoJSON map payload generation",
-            latency_ms=round(t_latency, 2),
-            status="COMPLETED",
-            input_payload={"language": lang, "status": state.safety_status.value, "model": synth_model},
-            output_summary=synth_summary,
-            confidence_score=1.0,
-            citations=synth_citations,
-        )
+    # 3. Build GeoJSON Map Payload & initial Synthesis trace BEFORE LLM calls
+    # so synthesis timeout/cancellation never returns an empty map or drops the trace.
+    state.map_payload = _build_map_payload(state)
+    features = state.map_payload.get("features", [])
+    synth_trace = AgentTrace(
+        agent_name="SynthesisExplainabilityAgent",
+        task_description="Multilingual evidence synthesis with Nugen/Gemini and interactive GeoJSON map payload generation",
+        latency_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+        status="COMPLETED",
+        input_payload={"language": lang, "status": state.safety_status.value, "model": "deterministic_engine"},
+        output_summary=f"Generated {len(evidence)} evidence points and {len(features)} map features in language '{lang}'.",
+        confidence_score=1.0,
+        citations=["ORCA Synthesis Engine"],
     )
+    state.agent_traces.append(synth_trace)
+
+    stage_budget = max_budget if max_budget is not None else _SYNTHESIS_BUDGET_VAR.get()
+    if stage_budget is None:
+        stage_budget = SYNTHESIS_STAGE_BUDGET_SECONDS
+
+    # 4. Dynamic LLM Synthesis (Nugen aligned model -> Gemini Flash -> Template fallback)
+    nugen_used = False
+    gemini_used = False
+    global _NUGEN_COOLDOWN_UNTIL
+
+    try:
+        if NUGEN_API_KEY and NUGEN_MODEL_ID:
+            remaining_for_nugen = stage_budget - (time.perf_counter() - t_start)
+            nugen_budget = min(NUGEN_SYNTHESIS_BUDGET_SECONDS, remaining_for_nugen)
+            if nugen_budget > 0.0:
+                try:
+                    nugen_text = await asyncio.wait_for(
+                        _call_nugen_synthesis(state, evidence, max_synthesis_budget=nugen_budget),
+                        timeout=nugen_budget,
+                    )
+                    if nugen_text and _verdict_guard_ok(nugen_text, state.risk_verdict):
+                        state.recommendation = nugen_text
+                        state.synthesis_mode = "nugen"
+                        if not state.synthesis_model:
+                            state.synthesis_model = NUGEN_MODEL_ID
+                        nugen_used = True
+                    elif nugen_text:
+                        logger.warning(
+                            "SYNTHESIS_VERDICT_GUARD rejected Nugen text (verdict mismatch vs %s); falling back to secondary provider.",
+                            state.risk_verdict,
+                        )
+                        state.synthesis_model = None
+                    else:
+                        logger.info("Nugen synthesis returned None; falling back to secondary provider.")
+                except asyncio.TimeoutError:
+                    _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
+                    logger.warning(
+                        "Nugen synthesis timed out past %.2fs budget; falling back to secondary provider.",
+                        nugen_budget,
+                    )
+                    state.synthesis_model = None
+                except Exception as e:
+                    _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
+                    logger.warning("Nugen synthesis bypassed (%s); falling back to secondary provider.", e)
+                    state.synthesis_model = None
+
+        if not nugen_used:
+            if GEMINI_API_KEY:
+                remaining_for_gemini = stage_budget - (time.perf_counter() - t_start)
+                gemini_budget = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, remaining_for_gemini)
+                if gemini_budget > 0.0:
+                    try:
+                        gemini_text = await asyncio.wait_for(
+                            _call_gemini_synthesis(state, evidence, max_synthesis_budget=gemini_budget),
+                            timeout=gemini_budget,
+                        )
+                        if gemini_text and _verdict_guard_ok(gemini_text, state.risk_verdict):
+                            state.recommendation = gemini_text
+                            state.synthesis_mode = "gemini"
+                            if not state.synthesis_model:
+                                state.synthesis_model = GEMINI_MODEL
+                            gemini_used = True
+                        elif gemini_text:
+                            logger.warning(
+                                "SYNTHESIS_VERDICT_GUARD rejected Gemini text (verdict mismatch vs %s); using template synthesis.",
+                                state.risk_verdict,
+                            )
+                            state.synthesis_mode = "template_fallback"
+                            state.synthesis_model = None
+                        else:
+                            logger.info("Gemini synthesis returned None; using template synthesis.")
+                            state.synthesis_mode = "template_fallback"
+                            state.synthesis_model = None
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "Gemini synthesis timed out past %.2fs budget; using template synthesis.",
+                            gemini_budget,
+                        )
+                        state.synthesis_mode = "template_fallback"
+                        state.synthesis_model = None
+                    except Exception as e:
+                        logger.warning("Google Gemini synthesis bypassed (%s); using template synthesis.", e)
+                        state.synthesis_mode = "template_fallback"
+                        state.synthesis_model = None
+                else:
+                    state.synthesis_mode = "template_fallback"
+                    state.synthesis_model = None
+            else:
+                state.synthesis_mode = "template_fallback"
+                state.synthesis_model = None
+    finally:
+        if nugen_used:
+            synth_model = state.synthesis_model or NUGEN_MODEL_ID
+            synth_trace.input_payload["model"] = synth_model
+            synth_trace.citations = ["Nugen Inference API", "ORCA Marine Reasoning Engine"]
+            synth_trace.output_summary = (
+                f"Synthesized via Nugen aligned model ({synth_model}) in language '{lang}' with {len(evidence)} evidence points."
+            )
+        elif gemini_used:
+            synth_model = state.synthesis_model or GEMINI_MODEL
+            synth_trace.input_payload["model"] = synth_model
+            synth_trace.citations = ["Google Gemini API", "ORCA Marine Reasoning Engine"]
+            synth_trace.output_summary = (
+                f"Synthesized via Google Gemini ({synth_model}) in language '{lang}' with {len(evidence)} evidence points."
+            )
+        synth_trace.latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
 
 
 # ==============================================================================
@@ -1569,11 +1625,34 @@ async def run_orchestrator(request: ChatRequest) -> ChatResponse:
         )
         state.synthesis_mode = "template_fallback"
     else:
+        budget_token = _SYNTHESIS_BUDGET_VAR.set(synthesis_budget)
         try:
             await asyncio.wait_for(synthesize_response(state), timeout=synthesis_budget)
         except asyncio.TimeoutError:
             logger.warning("Synthesis stage exceeded %.1fs budget; falling back to template synthesis.", synthesis_budget)
             state.synthesis_mode = "template_fallback"
+        finally:
+            _SYNTHESIS_BUDGET_VAR.reset(budget_token)
+    if not state.map_payload.get("features"):
+        state.map_payload = _build_map_payload(state)
+    if not any(t.agent_name == "SynthesisExplainabilityAgent" for t in state.agent_traces):
+        features = state.map_payload.get("features", [])
+        state.agent_traces.append(
+            AgentTrace(
+                agent_name="SynthesisExplainabilityAgent",
+                task_description="Multilingual evidence synthesis with Nugen/Gemini and interactive GeoJSON map payload generation",
+                latency_ms=round((time.perf_counter() - t_synth_start) * 1000.0, 2),
+                status="COMPLETED",
+                input_payload={
+                    "language": state.detected_language,
+                    "status": state.safety_status.value,
+                    "model": "deterministic_engine",
+                },
+                output_summary=f"Generated {len(state.evidence_and_reasoning)} evidence points and {len(features)} map features in language '{state.detected_language}'.",
+                confidence_score=1.0,
+                citations=["ORCA Synthesis Engine"],
+            )
+        )
     if not state.recommendation:
         # Guarantee a non-empty answer: even if synthesis was cut before it
         # could write its template, the deterministic safety evaluation above

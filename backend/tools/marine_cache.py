@@ -45,7 +45,21 @@ FALLBACK_REFRESH_MIN_AGE_SECONDS = 120.0
 FLEET_WARM_GAP_SECONDS = 2.0
 PFZ_RECOMPUTE_INTERVAL_SECONDS = 21600.0
 WEATHER_REFRESH_INTERVAL_SECONDS = 1800.0
+REQUESTED_HARBOUR_TTL_SECONDS = 7200.0
 VIP_HARBOUR_IDS = ("rameswaram",)
+
+_WARM_SEMAPHORE: Optional[asyncio.Semaphore] = None
+_WARM_SEMAPHORE_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_warm_semaphore() -> asyncio.Semaphore:
+    """Returns the global Semaphore(1) bound to the current running event loop."""
+    global _WARM_SEMAPHORE, _WARM_SEMAPHORE_LOOP
+    loop = asyncio.get_running_loop()
+    if _WARM_SEMAPHORE is None or _WARM_SEMAPHORE_LOOP is not loop:
+        _WARM_SEMAPHORE = asyncio.Semaphore(1)
+        _WARM_SEMAPHORE_LOOP = loop
+    return _WARM_SEMAPHORE
 
 
 @dataclass
@@ -79,6 +93,28 @@ class MarineDataCache:
         self._is_warmed: bool = False
         self._refresh_inflight: set = set()
         self._requested_harbour_ids: set = set()
+        self._requested_harbour_last_seen: Dict[str, datetime] = {}
+
+    async def _warm_harbour_serialized(
+        self, harbour: HarbourInfo, timeout: float = 20.0
+    ) -> HarbourCacheEntry:
+        """Serialises background harbour warms behind the global Semaphore(1)."""
+        async with _get_warm_semaphore():
+            return await self.warm_harbour(harbour, timeout=timeout)
+
+    def evict_inactive_requested_harbours(
+        self, max_idle_seconds: float = REQUESTED_HARBOUR_TTL_SECONDS
+    ) -> List[str]:
+        """Evicts harbours inactive for at least max_idle_seconds from _requested_harbour_ids."""
+        now = datetime.now(timezone.utc)
+        evicted: List[str] = []
+        for hid in list(self._requested_harbour_ids):
+            last_seen = self._requested_harbour_last_seen.get(hid)
+            if last_seen is None or (now - last_seen).total_seconds() >= max_idle_seconds:
+                self._requested_harbour_ids.discard(hid)
+                self._requested_harbour_last_seen.pop(hid, None)
+                evicted.append(hid)
+        return evicted
 
     def is_warmed(self) -> bool:
         return self._is_warmed
@@ -278,16 +314,23 @@ class MarineDataCache:
             weather_data_mode = "LIVE"
             weather_ts = None
 
-            if isinstance(res_cc, WeatherHazardReport):
-                weather_by_vessel[VesselType.COUNTRY_CRAFT.value] = res_cc
-                weather_data_mode = (
-                    res_cc.evidence_ledger_entry.data_mode
-                    if res_cc.evidence_ledger_entry
-                    else "LIVE"
-                )
+            existing_weather_live = (
+                existing is not None
+                and existing.weather_data_mode == "LIVE"
+                and VesselType.COUNTRY_CRAFT.value in existing.weather_by_vessel
+            )
+            cc_report = res_cc if isinstance(res_cc, WeatherHazardReport) else None
+            cc_mode = (
+                cc_report.evidence_ledger_entry.data_mode
+                if cc_report is not None and cc_report.evidence_ledger_entry
+                else ("LIVE" if cc_report is not None else "FALLBACK_SNAPSHOT")
+            )
+            if cc_report is not None and not (existing_weather_live and cc_mode == "FALLBACK_SNAPSHOT"):
+                weather_by_vessel[VesselType.COUNTRY_CRAFT.value] = cc_report
+                weather_data_mode = cc_mode
                 weather_ts = (
-                    res_cc.evidence_ledger_entry.timestamp_utc
-                    if res_cc.evidence_ledger_entry
+                    cc_report.evidence_ledger_entry.timestamp_utc
+                    if cc_report.evidence_ledger_entry
                     else None
                 )
             else:
@@ -295,9 +338,21 @@ class MarineDataCache:
                     fallback.weather_by_vessel[VesselType.COUNTRY_CRAFT.value]
                 )
                 weather_data_mode = fallback.weather_data_mode
+                weather_ts = fallback.weather_timestamp
 
-            if isinstance(res_tr, WeatherHazardReport):
-                weather_by_vessel[VesselType.MECHANIZED_TRAWLER.value] = res_tr
+            existing_tr_live = (
+                existing is not None
+                and existing.weather_data_mode == "LIVE"
+                and VesselType.MECHANIZED_TRAWLER.value in existing.weather_by_vessel
+            )
+            tr_report = res_tr if isinstance(res_tr, WeatherHazardReport) else None
+            tr_mode = (
+                tr_report.evidence_ledger_entry.data_mode
+                if tr_report is not None and tr_report.evidence_ledger_entry
+                else ("LIVE" if tr_report is not None else "FALLBACK_SNAPSHOT")
+            )
+            if tr_report is not None and not (existing_tr_live and tr_mode == "FALLBACK_SNAPSHOT"):
+                weather_by_vessel[VesselType.MECHANIZED_TRAWLER.value] = tr_report
             else:
                 weather_by_vessel[VesselType.MECHANIZED_TRAWLER.value] = (
                     fallback.weather_by_vessel[VesselType.MECHANIZED_TRAWLER.value]
@@ -307,17 +362,33 @@ class MarineDataCache:
             pfz_data_mode = "LIVE_SATELLITE"
             satellite_ts = None
 
-            if isinstance(res_pfz, PFZReport):
+            if skip_pfz:
+                pfz_report = existing.pfz_report
+                pfz_data_mode = existing.pfz_data_mode
+                satellite_ts = existing.satellite_timestamp
+                pfz_computed_at = existing.pfz_computed_at
+            elif isinstance(res_pfz, PFZReport) and getattr(res_pfz, "data_mode", "LIVE_SATELLITE") == "LIVE_SATELLITE":
                 pfz_report = res_pfz
-                pfz_data_mode = getattr(res_pfz, "data_mode", "LIVE_SATELLITE")
+                pfz_data_mode = "LIVE_SATELLITE"
                 satellite_ts = getattr(res_pfz, "satellite_timestamp", None)
-                if not skip_pfz:
-                    pfz_computed_at = datetime.now(timezone.utc)
+                pfz_computed_at = datetime.now(timezone.utc)
+            elif existing is not None and existing.pfz_report is not None and existing.pfz_data_mode == "LIVE_SATELLITE":
+                # Never overwrite existing LIVE_SATELLITE PFZ with FALLBACK_SNAPSHOT or failed refresh
+                pfz_report = existing.pfz_report
+                pfz_data_mode = existing.pfz_data_mode
+                satellite_ts = existing.satellite_timestamp
+                pfz_computed_at = existing.pfz_computed_at
+            elif isinstance(res_pfz, PFZReport):
+                # Non-live PFZ (e.g. FALLBACK_SNAPSHOT): leave pfz_computed_at unset so self-healing retries
+                pfz_report = res_pfz
+                pfz_data_mode = getattr(res_pfz, "data_mode", "FALLBACK_SNAPSHOT")
+                satellite_ts = getattr(res_pfz, "satellite_timestamp", None)
+                pfz_computed_at = None
             else:
                 pfz_report = fallback.pfz_report or compute_pfz_zones_sync_fallback(harbour)
-                pfz_data_mode = fallback.pfz_data_mode
-                satellite_ts = fallback.satellite_timestamp
-                pfz_computed_at = existing.pfz_computed_at if existing else None
+                pfz_data_mode = getattr(pfz_report, "data_mode", "FALLBACK_SNAPSHOT")
+                satellite_ts = getattr(pfz_report, "satellite_timestamp", None)
+                pfz_computed_at = None
 
             geofence = check_geofence(harbour.lon, harbour.lat, is_harbour_mooring=True)
 
@@ -402,11 +473,17 @@ class MarineDataCache:
         for index, h in enumerate(vip_harbours):
             if index > 0:
                 await asyncio.sleep(FLEET_WARM_GAP_SECONDS)
+            key = h.id.lower()
+            if key in self._refresh_inflight:
+                continue
+            self._refresh_inflight.add(key)
             try:
-                entry = await self.warm_harbour(h, timeout=timeout_per_harbour)
+                entry = await self._warm_harbour_serialized(h, timeout=timeout_per_harbour)
             except Exception as err:
                 logger.warning("VIP warm failed for harbour %s: %s", h.id, err)
                 continue
+            finally:
+                self._refresh_inflight.discard(key)
             if isinstance(entry, HarbourCacheEntry):
                 successful += 1
         t_elapsed = asyncio.get_running_loop().time() - t_start
@@ -429,7 +506,9 @@ class MarineDataCache:
         2. If cold/missing, returns the deterministic fallback snapshot immediately
            and schedules ONE background warm; the caller never waits on the network.
         """
-        self._requested_harbour_ids.add(harbour.id.lower())
+        key = harbour.id.lower()
+        self._requested_harbour_ids.add(key)
+        self._requested_harbour_last_seen[key] = datetime.now(timezone.utc)
         entry = self.get_entry(harbour.id)
         if entry is not None and len(entry.weather_by_vessel) > 0 and entry.pfz_report is not None:
             # Stale-while-revalidate: a fallback entry older than the minimum
@@ -440,13 +519,12 @@ class MarineDataCache:
                 or entry.pfz_data_mode == "FALLBACK_SNAPSHOT"
             )
             age_seconds = (datetime.now(timezone.utc) - entry.fetched_at).total_seconds()
-            key = harbour.id.lower()
             if is_fallback and age_seconds > FALLBACK_REFRESH_MIN_AGE_SECONDS and key not in self._refresh_inflight:
                 self._refresh_inflight.add(key)
 
                 async def _bg_refresh(h=harbour, k=key):
                     try:
-                        await self.warm_harbour(h, timeout=20.0)
+                        await self._warm_harbour_serialized(h, timeout=20.0)
                     except Exception:
                         pass
                     finally:
@@ -469,13 +547,12 @@ class MarineDataCache:
         )
         fallback = self.create_fallback_entry(harbour)
         self.set_entry(fallback)
-        key = harbour.id.lower()
         if key not in self._refresh_inflight:
             self._refresh_inflight.add(key)
 
             async def _bg_warm(h=harbour, k=key):
                 try:
-                    await self.warm_harbour(h, timeout=20.0)
+                    await self._warm_harbour_serialized(h, timeout=20.0)
                 except Exception:
                     pass
                 finally:
@@ -504,6 +581,7 @@ class MarineDataCache:
             while True:
                 try:
                     await asyncio.sleep(WEATHER_REFRESH_INTERVAL_SECONDS)
+                    self.evict_inactive_requested_harbours()
                     harbours_dict = load_harbours_dict()
                     target_ids = set(VIP_HARBOUR_IDS) | self._requested_harbour_ids
                     targets = [harbours_dict[hid] for hid in target_ids if hid in harbours_dict]
@@ -511,10 +589,16 @@ class MarineDataCache:
                     for idx, h in enumerate(targets):
                         if idx > 0:
                             await asyncio.sleep(FLEET_WARM_GAP_SECONDS)
+                        key = h.id.lower()
+                        if key in self._refresh_inflight:
+                            continue
+                        self._refresh_inflight.add(key)
                         try:
-                            await self.warm_harbour(h, timeout=20.0)  # timeout_per_harbour=20.0
+                            await self._warm_harbour_serialized(h, timeout=20.0)  # timeout_per_harbour=20.0
                         except Exception as refresh_err:
                             logger.warning("Periodic refresh failed for harbour %s: %s", h.id, refresh_err)
+                        finally:
+                            self._refresh_inflight.discard(key)
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
