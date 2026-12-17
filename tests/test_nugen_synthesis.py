@@ -45,12 +45,12 @@ def reset_test_state():
     limiter._storage.reset()
     _CHAT_CACHE.clear()
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
     yield
     limiter._storage.reset()
     _CHAT_CACHE.clear()
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
 
 
 def test_nugen_synthesis_success():

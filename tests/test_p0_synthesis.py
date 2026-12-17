@@ -45,10 +45,10 @@ def _make_state() -> OrchestratorState:
 
 @pytest.fixture(autouse=True)
 def reset_gemini_cooldown():
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
     yield
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
 
 
@@ -177,18 +177,19 @@ async def test_gemini_uses_header_deduplicates_models_no_14s_clamp_and_records_a
     assert state.models_attempted == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert state.synthesis_model == "gemini-3.5-flash-lite"
 
-    # First call verifies no ?key= in URL, header auth, and no 14s clamp
+    # First call verifies no ?key= in URL, header auth, and 6.0s cap when fallback remains
     first_call = mock_client.post.call_args_list[0]
     assert "?key=" not in first_call.args[0]
     assert "gemini-3.6-flash:generateContent" in first_call.args[0]
     assert first_call.kwargs["headers"]["x-goog-api-key"] == "secret-gemini-key"
-    assert first_call.kwargs["timeout"] > 14.0
+    assert first_call.kwargs["timeout"] == pytest.approx(6.0, abs=0.2)
 
-    # Second call verifies fallback model
+    # Second call verifies fallback model gets full remaining budget (>14.0s, no 14s clamp)
     second_call = mock_client.post.call_args_list[1]
     assert "?key=" not in second_call.args[0]
     assert "gemini-3.5-flash-lite:generateContent" in second_call.args[0]
     assert second_call.kwargs["headers"]["x-goog-api-key"] == "secret-gemini-key"
+    assert second_call.kwargs["timeout"] > 14.0
 
 
 @pytest.mark.asyncio

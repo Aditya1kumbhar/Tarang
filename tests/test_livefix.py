@@ -45,13 +45,13 @@ def _reset_state():
     _LAST_DASHBOARD_SUMMARIES.clear()
     limiter._storage.reset()
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
     yield
     _CHAT_CACHE.clear()
     _LAST_DASHBOARD_SUMMARIES.clear()
     limiter._storage.reset()
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
 
 
 @pytest.mark.asyncio

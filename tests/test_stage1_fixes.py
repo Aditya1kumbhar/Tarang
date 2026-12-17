@@ -107,10 +107,10 @@ def _make_live_weather(harbour: HarbourInfo, vt: VesselType) -> WeatherHazardRep
 @pytest.fixture(autouse=True)
 def _reset_orchestrator_cooldowns():
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
     yield
     orchestrator._NUGEN_COOLDOWN_UNTIL = 0.0
-    orchestrator._GEMINI_COOLDOWN_UNTIL = 0.0
+    orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
 
 
 # ---------------------------------------------------------------------------
