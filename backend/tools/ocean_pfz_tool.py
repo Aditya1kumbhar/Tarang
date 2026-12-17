@@ -271,8 +271,10 @@ def _build_pfz_report_sync(
 
         score, s_sst, s_front, s_chl = calculate_composite_pfz_score(sst, grad, chla)
 
-        # Geofence safety check (IMBL and MPA polygons)
-        geofence_res = check_geofence(p_lon, p_lat)
+        # Geofence safety check (IMBL crossing from harbour origin + MPA polygons)
+        geofence_res = check_geofence(
+            p_lon, p_lat, origin_lon=harbour.lon, origin_lat=harbour.lat
+        )
         is_safe = not geofence_res.is_violation and geofence_res.alert_level != "CRITICAL"
 
         # Construct biological rationale

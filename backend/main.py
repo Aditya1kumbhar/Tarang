@@ -500,7 +500,7 @@ def _build_fallback_dashboard_summary(
     )
     pfz_report = compute_pfz_zones_sync_fallback(harbour)
     top_pfz = pfz_report.top_recommendation
-    geofence = check_geofence(harbour.lon, harbour.lat)
+    geofence = check_geofence(harbour.lon, harbour.lat, is_harbour_mooring=True)
 
     safety_override = None
     if weather.safety_status == SafetyLevel.RED_ALERT or geofence.alert_level == "CRITICAL":
@@ -579,7 +579,9 @@ async def _compute_dashboard_summary_impl(
     top_pfz = pfz_report.top_recommendation if pfz_report else None
 
     # 3. Geofence Check
-    geofence = cached_entry.geofence or check_geofence(harbour.lon, harbour.lat)
+    geofence = cached_entry.geofence or check_geofence(
+        harbour.lon, harbour.lat, is_harbour_mooring=True
+    )
 
     # 4. Maritime Safety Override Banner
     safety_override = None
@@ -738,14 +740,16 @@ async def get_district_board(
             risk_verdict = cached_weather.risk_verdict
             wave_h = cached_weather.wave_height_m
             wind_spd = cached_weather.wind_speed_kmh
-            geofence = cached_entry.geofence or check_geofence(h.lon, h.lat)
+            geofence = cached_entry.geofence or check_geofence(
+                h.lon, h.lat, is_harbour_mooring=True
+            )
         else:
             metrics = get_fallback_marine_and_weather(h.lat, h.lon)
             safety_status, advisory, _, _, cb_triggered = assess_vessel_safety(metrics, vessel_type)
             safety_index, risk_verdict = calculate_sea_venture_safety_index(metrics, vessel_type)
             wave_h = metrics["wave_height_m"]
             wind_spd = metrics["wind_speed_kmh"]
-            geofence = check_geofence(h.lon, h.lat)
+            geofence = check_geofence(h.lon, h.lat, is_harbour_mooring=True)
 
         if geofence.is_violation or geofence.alert_level == "CRITICAL":
             safety_index = max(safety_index, 92)

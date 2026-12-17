@@ -5,8 +5,8 @@
   "points": [
     {
       "sector": "rameswaram_palk_bay",
-      "lat": 9.38,
-      "lon": 79.45,
+      "lat": 9.48,
+      "lon": 79.36,
       "sst_c": 28.2,
       "chla_mg_m3": 1.45,
       "sst_gradient_c_per_km": 0.18,
@@ -14,8 +14,8 @@
     },
     {
       "sector": "rameswaram_gulf_of_mannar",
-      "lat": 9.18,
-      "lon": 79.38,
+      "lat": 9.15,
+      "lon": 78.95,
       "sst_c": 27.8,
       "chla_mg_m3": 1.85,
       "sst_gradient_c_per_km": 0.22,
@@ -23,8 +23,8 @@
     },
     {
       "sector": "rameswaram_deep_south",
-      "lat": 9.05,
-      "lon": 79.25,
+      "lat": 8.95,
+      "lon": 78.65,
       "sst_c": 27.4,
       "chla_mg_m3": 2.1,
       "sst_gradient_c_per_km": 0.24,
@@ -32,8 +32,8 @@
     },
     {
       "sector": "rameswaram_near_imbl",
-      "lat": 9.335,
-      "lon": 79.40,
+      "lat": 9.35,
+      "lon": 79.37,
       "sst_c": 28.0,
       "chla_mg_m3": 1.6,
       "sst_gradient_c_per_km": 0.19,

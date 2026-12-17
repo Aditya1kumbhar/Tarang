@@ -21,6 +21,7 @@ from shapely.ops import nearest_points
 from backend.config import (
     GEOFENCE_CRITICAL_NM,
     GEOFENCE_WARNING_NM,
+    HARBOURS_FILE,
     IMBL_FILE,
     MPA_FILE,
     NM_TO_KM,
@@ -96,17 +97,35 @@ def _get_mpa_geometries() -> Tuple[Tuple[str, Any], ...]:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _get_registered_harbour_coords() -> Tuple[Tuple[float, float], ...]:
+    with open(HARBOURS_FILE, "r", encoding="utf-8") as f:
+        return tuple((float(h["lon"]), float(h["lat"])) for h in json.load(f))
+
+
+def _is_registered_harbour_point(lon: float, lat: float, tolerance_m: float = 50.0) -> bool:
+    """Returns True if (lon, lat) coincides with a registered harbour mooring coordinate."""
+    for h_lon, h_lat in _get_registered_harbour_coords():
+        if GEOD_WGS84.inv(lon, lat, h_lon, h_lat)[2] <= tolerance_m:
+            return True
+    return False
+
+
 def check_geofence(
     lon: float,
     lat: float,
     origin_lon: Optional[float] = None,
     origin_lat: Optional[float] = None,
+    is_harbour_mooring: bool = False,
 ) -> GeofenceAssessment:
     """
     Evaluates vessel / point proximity against all IMBL and MPA boundaries.
     Uses cached Shapely geometries and WGS84 ellipsoidal geodesic distances.
     If origin coordinates are provided, also detects if the transit path crosses
     the International Maritime Boundary Line into foreign territorial waters.
+    When is_harbour_mooring=True, a registered jetty/mooring point located inside
+    an MPA polygon receives a non-violating WARNING advisory rather than CRITICAL,
+    while IMBL rules and all offshore/target/arbitrary points remain strictly CRITICAL.
     """
     imbl_geoms = _get_imbl_geometries()
     mpa_geoms = _get_mpa_geometries()
@@ -178,6 +197,14 @@ def check_geofence(
             f"Border crossing point is {crossing_dist_nm:.1f} NM from harbour. "
             "Severe risk of international apprehension or hostile interdiction! Reverse heading immediately."
         )
+    elif inside_mpa and is_harbour_mooring:
+        alert_level = "WARNING"
+        is_violation = False
+        directive = (
+            f"HARBOUR MOORING ADVISORY: Landing jetty lies inside/adjacent to '{inside_mpa_name}'. "
+            "Sanctuary no-take regulations apply offshore; avoid fishing or unauthorized motorized "
+            "transit inside protected waters."
+        )
     elif inside_mpa:
         alert_level = "CRITICAL"
         is_violation = True
@@ -220,6 +247,7 @@ def check_geofence(
             "distance_km": round(min_dist_km, 3),
             "distance_nm": round(min_dist_nm, 3),
             "inside_mpa": inside_mpa,
+            "is_harbour_mooring": is_harbour_mooring,
             "boundary_type": closest_boundary_type.value if closest_boundary_type else None,
             "boundary_name": closest_boundary_name,
         },
@@ -252,16 +280,32 @@ def compute_safe_route(
     destination_name: str = "PFZ Recommendation Zone",
     wave_height_m: float = 1.0,
     wind_speed_kmh: float = 15.0,
+    origin_is_harbour_mooring: bool = False,
 ) -> NavigationRoute:
     """
     Constructs an A* wave-aware maritime navigation route between harbour and destination.
     Strictly avoids crossing IMBL lines or entering MPA restricted polygons.
+    When the origin is a registered harbour mooring inside an MPA, only the initial
+    departure leg exiting that origin MPA to open water is permitted; all offshore
+    route segments, waypoints, and destinations remain strictly clear of MPAs and IMBLs.
     """
     imbl_geoms = [geom for _, geom in _get_imbl_geometries()]
     mpa_geoms = [geom for _, geom in _get_mpa_geometries()]
 
-    # Pre-check destination safety
-    dest_assessment = check_geofence(target_lon, target_lat)
+    origin_is_harbour = origin_is_harbour_mooring or _is_registered_harbour_point(start_lon, start_lat)
+    start_pt = Point(start_lon, start_lat)
+    origin_mpas = [mpa for mpa in mpa_geoms if mpa.contains(start_pt)] if origin_is_harbour else []
+    non_origin_mpas = [
+        mpa for mpa in mpa_geoms if not (origin_is_harbour and mpa.contains(start_pt))
+    ]
+    same_point = abs(start_lat - target_lat) < 1e-6 and abs(start_lon - target_lon) < 1e-6
+
+    # Pre-check destination safety (only exempt when target is the harbour mooring itself)
+    dest_assessment = check_geofence(
+        target_lon,
+        target_lat,
+        is_harbour_mooring=bool(same_point and origin_is_harbour),
+    )
     avoided_hazards = []
     if dest_assessment.is_violation:
         avoided_hazards.append(
@@ -269,11 +313,12 @@ def compute_safe_route(
             f"({dest_assessment.boundary_name})"
         )
 
-    def _intersects_restricted(line: LineString) -> bool:
+    def _intersects_restricted(line: LineString, allow_origin_mpa_exit: bool = False) -> bool:
         for imbl in imbl_geoms:
             if line.intersects(imbl):
                 return True
-        for mpa in mpa_geoms:
+        mpas_to_check = non_origin_mpas if allow_origin_mpa_exit else mpa_geoms
+        for mpa in mpas_to_check:
             if line.intersects(mpa):
                 return True
         return False
@@ -281,7 +326,7 @@ def compute_safe_route(
     def _point_violates(p_lon: float, p_lat: float) -> bool:
         pt = Point(p_lon, p_lat)
         for mpa in mpa_geoms:
-            if mpa.contains(pt):
+            if mpa.intersects(pt):
                 return True
         # Check proximity to IMBL (< 1.0 NM)
         for imbl in imbl_geoms:
@@ -292,7 +337,10 @@ def compute_safe_route(
 
     # Check direct route
     direct_line = LineString([(start_lon, start_lat), (target_lon, target_lat)])
-    direct_safe = not _intersects_restricted(direct_line) and not _point_violates(target_lon, target_lat)
+    direct_safe = (
+        (same_point and origin_is_harbour)
+        or (not _intersects_restricted(direct_line) and not _point_violates(target_lon, target_lat))
+    )
 
     if direct_safe:
         # Direct route is completely obstacle-free
@@ -361,18 +409,26 @@ def compute_safe_route(
                             G.add_edge((x1, y1), (x2, y2), weight=d_km * wave_penalty, dist_km=d_km)
 
         # Find nearest valid nodes to start and target
-        def _nearest_node(target_pt: Tuple[float, float]) -> Optional[Tuple[float, float]]:
+        def _nearest_node(
+            target_pt: Tuple[float, float],
+            allow_origin_mpa_exit: bool = False,
+        ) -> Optional[Tuple[float, float]]:
             best_n = None
             best_d = float("inf")
             for n in valid_nodes:
+                if G.degree(n) == 0:
+                    continue
                 d = GEOD_WGS84.inv(target_pt[0], target_pt[1], n[0], n[1])[2]
-                if d < best_d and not _intersects_restricted(LineString([target_pt, n])):
+                if d < best_d and not _intersects_restricted(
+                    LineString([target_pt, n]),
+                    allow_origin_mpa_exit=allow_origin_mpa_exit,
+                ):
                     best_d = d
                     best_n = n
             return best_n
 
-        source_node = _nearest_node((start_lon, start_lat))
-        dest_node = _nearest_node((target_lon, target_lat))
+        source_node = _nearest_node((start_lon, start_lat), allow_origin_mpa_exit=bool(origin_mpas))
+        dest_node = _nearest_node((target_lon, target_lat), allow_origin_mpa_exit=False)
 
         if source_node and dest_node and nx.has_path(G, source_node, dest_node):
             def heuristic(u, v):

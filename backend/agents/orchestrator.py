@@ -418,6 +418,7 @@ async def run_geospatial_navigation_agent(state: OrchestratorState) -> None:
 
     try:
         # Determine evaluation coordinates: priority to explicit target, then top PFZ candidate
+        is_harbour_mooring = False
         if state.target_coordinates:
             eval_lat, eval_lon = state.target_coordinates
             dest_name = state.target_name or "Specified Target Coordinates"
@@ -429,10 +430,17 @@ async def run_geospatial_navigation_agent(state: OrchestratorState) -> None:
             eval_lat = state.harbour.lat
             eval_lon = state.harbour.lon
             dest_name = state.harbour.name
+            is_harbour_mooring = True
 
         # 1. Check Geofence
         geofence_res = await loop.run_in_executor(
-            None, check_geofence, eval_lon, eval_lat, state.harbour.lon, state.harbour.lat
+            None,
+            check_geofence,
+            eval_lon,
+            eval_lat,
+            state.harbour.lon,
+            state.harbour.lat,
+            is_harbour_mooring,
         )
         state.geofence_assessment = geofence_res
         state.provenance_list.append(geofence_res.provenance)
@@ -453,6 +461,7 @@ async def run_geospatial_navigation_agent(state: OrchestratorState) -> None:
                 dest_name,
                 wave_h,
                 wind_spd,
+                True,
             )
             state.navigation_route = route
             state.provenance_list.append(route.provenance)
@@ -573,6 +582,11 @@ def enforce_safety_circuit_breaker(state: OrchestratorState) -> None:
     if state.weather_report:
         state.sea_venture_safety_index = state.weather_report.sea_venture_safety_index
         state.risk_verdict = state.weather_report.risk_verdict
+        if not triggered and (state.risk_verdict or "").strip().upper() == "EXTREME":
+            triggered = True
+            reasons.append(
+                f"Extreme Sea-Venture Safety Index ({state.sea_venture_safety_index}/100)"
+            )
         if state.weather_report.evidence_ledger_entry:
             state.evidence_ledger.append(state.weather_report.evidence_ledger_entry)
 
@@ -637,9 +651,10 @@ def enforce_safety_circuit_breaker(state: OrchestratorState) -> None:
         state.sea_venture_safety_index = max(state.sea_venture_safety_index, 92)
         state.risk_verdict = "EXTREME"
         state.safety_override_banner = get_safety_override_banner("RED_ALERT", state.detected_language)
-    elif state.safety_status == SafetyLevel.AMBER:
+    elif state.safety_status == SafetyLevel.AMBER or (state.risk_verdict or "").strip().upper() == "HIGH":
+        state.safety_status = SafetyLevel.AMBER
         state.sea_venture_safety_index = max(state.sea_venture_safety_index, 35)
-        if state.risk_verdict == "LOW":
+        if (state.risk_verdict or "").strip().upper() == "LOW":
             state.risk_verdict = "MODERATE"
         state.safety_override_banner = get_safety_override_banner("AMBER", state.detected_language)
 
@@ -1024,34 +1039,42 @@ async def synthesize_response(state: OrchestratorState) -> None:
 
     # 1. Compile Evidence Items
     weather_is_fallback = False
+    weather_is_partial_live = False
     if state.weather_report:
         weather_is_fallback = (
             getattr(state.weather_report, "is_fallback", False)
             or getattr(state.weather_report, "data_mode", "") == "FALLBACK_SNAPSHOT"
-            or (state.weather_report.provenance and getattr(state.weather_report.provenance, "data_mode", "") == "FALLBACK_SNAPSHOT")
+            or (state.weather_report.provenance and state.weather_report.provenance.metrics.get("data_mode") == "FALLBACK_SNAPSHOT")
             or (state.weather_report.evidence_ledger_entry and state.weather_report.evidence_ledger_entry.data_mode == "FALLBACK_SNAPSHOT")
+        )
+        weather_is_partial_live = (
+            getattr(state.weather_report, "data_mode", "") == "PARTIAL_LIVE"
+            or (state.weather_report.provenance and state.weather_report.provenance.metrics.get("data_mode") == "PARTIAL_LIVE")
+            or (state.weather_report.evidence_ledger_entry and state.weather_report.evidence_ledger_entry.data_mode == "PARTIAL_LIVE")
         )
 
     pfz_is_fallback = False
     if state.pfz_report:
         pfz_is_fallback = (
             getattr(state.pfz_report, "data_mode", "") == "FALLBACK_SNAPSHOT"
-            or (state.pfz_report.provenance and getattr(state.pfz_report.provenance, "data_mode", "") == "FALLBACK_SNAPSHOT")
+            or (state.pfz_report.provenance and state.pfz_report.provenance.metrics.get("data_mode") == "FALLBACK_SNAPSHOT")
         )
 
     sat_ts = state.pfz_report.satellite_timestamp if state.pfz_report else None
 
-    if weather_is_fallback or pfz_is_fallback:
+    if weather_is_fallback or pfz_is_fallback or weather_is_partial_live:
         fallback_details = []
         if weather_is_fallback:
             fallback_details.append("weather telemetry running on offline baseline")
+        elif weather_is_partial_live:
+            fallback_details.append("Open-Meteo Marine live wave/swell active with Forecast wind/CAPE on offline baseline")
         if pfz_is_fallback:
             fallback_details.append("satellite ocean grid running on verified offline snapshot")
         evidence.append(
-            f"DATA PROVENANCE ALERT: System is currently running on FALLBACK_SNAPSHOT data ({', '.join(fallback_details)}). "
-            f"Live external satellite or weather servers are temporarily unreachable or refreshing. "
-            f"CRITICAL INSTRUCTION: DO NOT claim that real-time live satellite telemetry or current sensor passes are active. "
-            f"Truthfully inform the user that verified offline baseline data is being used for maritime safety until the live satellite link refreshes."
+            f"DATA PROVENANCE ALERT: System is currently running on {'PARTIAL_LIVE / ' if weather_is_partial_live else ''}FALLBACK_SNAPSHOT data ({', '.join(fallback_details)}). "
+            f"External satellite or forecast feeds are partially or temporarily unreachable or refreshing. "
+            f"CRITICAL INSTRUCTION: DO NOT claim that all real-time satellite and forecast feeds are simultaneously live. "
+            f"Truthfully inform the user about any verified offline baseline data in use until the live link refreshes."
         )
     else:
         evidence.append(
@@ -1101,16 +1124,22 @@ async def synthesize_response(state: OrchestratorState) -> None:
         )
 
     # 2. Localized Direct Recommendation
+    verdict_upper = (state.risk_verdict or "").strip().upper()
+    is_red_template = state.safety_status == SafetyLevel.RED_ALERT or verdict_upper == "EXTREME"
+    is_amber_template = (not is_red_template) and (
+        state.safety_status == SafetyLevel.AMBER or verdict_upper == "HIGH"
+    )
+
     # TAMIL
     if lang == "ta":
-        if state.safety_status == SafetyLevel.RED_ALERT:
+        if is_red_template:
             rec = (
                 f"எச்சரிக்கை: {state.harbour.local_name} பகுதியிலிருந்து {state.vessel_type.value} படகுகளுக்கு "
                 "கடலுக்குச் செல்வது பாதுகாப்பற்றது! "
             )
             if state.override_reasons:
                 rec += "காரணம்: " + "; ".join(state.override_reasons)
-        elif state.safety_status == SafetyLevel.AMBER:
+        elif is_amber_template:
             rec = (
                 f"கவனம்: {state.harbour.local_name} கடல் பகுதியில் எச்சரிக்கையுடன் செயல்படவும். "
                 "அலை மற்றும் காற்று வேகம் மிதமான அளவில் உள்ளது."
@@ -1134,14 +1163,14 @@ async def synthesize_response(state: OrchestratorState) -> None:
 
     # MALAYALAM
     elif lang == "ml":
-        if state.safety_status == SafetyLevel.RED_ALERT:
+        if is_red_template:
             rec = (
                 f"മുന്നറിയിപ്പ്: {state.harbour.local_name} തുറമുഖത്തുനിന്ന് {state.vessel_type.value} ബോട്ടുകൾ "
                 "കടലിൽ പോകുന്നത് അതീവ അപകടകരമാണ്! "
             )
             if state.override_reasons:
                 rec += "കാരണം: " + "; ".join(state.override_reasons)
-        elif state.safety_status == SafetyLevel.AMBER:
+        elif is_amber_template:
             rec = (
                 f"ജാഗ്രത: {state.harbour.local_name} തീരത്ത് കടൽ പ്രക്ഷുബ്ധമാകാൻ സാധ്യതയുണ്ട്. ജാഗ്രത പാലിക്കുക."
             )
@@ -1159,13 +1188,18 @@ async def synthesize_response(state: OrchestratorState) -> None:
 
     # TELUGU
     elif lang == "te":
-        if state.safety_status == SafetyLevel.RED_ALERT:
+        if is_red_template:
             rec = (
                 f"హెచ్చరిక: {state.harbour.local_name} నుండి {state.vessel_type.value} సముద్రంలోకి వెళ్లడం "
                 "చాలా ప్రమాదకరం! "
             )
             if state.override_reasons:
                 rec += "కారణం: " + "; ".join(state.override_reasons)
+        elif is_amber_template:
+            rec = (
+                f"జాగ్రత్త (హెచ్చరిక): {state.harbour.local_name} తీరంలో సముద్ర పరిస్థితులు మధ్యస్థం నుండి అధికంగా ఉన్నాయి "
+                f"({state.risk_verdict} Risk). {state.vessel_type.value} పడవలు అప్రమత్తంగా ఉండాలి."
+            )
         else:
             rec = (
                 f"సురక్షితం: {state.harbour.local_name} వద్ద సముద్ర పరిస్థితులు అనుకూలంగా ఉన్నాయి."
@@ -1173,13 +1207,18 @@ async def synthesize_response(state: OrchestratorState) -> None:
 
     # MARATHI
     elif lang == "mr":
-        if state.safety_status == SafetyLevel.RED_ALERT:
+        if is_red_template:
             rec = (
                 f"धोका सूचना: {state.harbour.local_name} येथून {state.vessel_type.value} नौकांसाठी "
                 "समुद्रात जाणे अत्यंत धोकादायक आहे! "
             )
             if state.override_reasons:
                 rec += "कारण: " + "; ".join(state.override_reasons)
+        elif is_amber_template:
+            rec = (
+                f"सावधानता सूचना: {state.harbour.local_name} किनारपट्टीवर समुद्र खवळलेला राहू शकतो "
+                f"({state.risk_verdict} Risk). {state.vessel_type.value} नौकांनी विशेष काळजी घ्यावी."
+            )
         else:
             rec = (
                 f"सुरक्षित: {state.harbour.local_name} येथे समुद्र शांत व मासेमारीसाठी अनुकूल आहे."
@@ -1187,14 +1226,14 @@ async def synthesize_response(state: OrchestratorState) -> None:
 
     # HINDI
     elif lang == "hi":
-        if state.safety_status == SafetyLevel.RED_ALERT:
+        if is_red_template:
             rec = (
                 f"चेतावनी: {state.harbour.name} से {state.vessel_type.value} के लिए समुद्र में जाना "
                 "अत्यंत जोखिम भरा है! "
             )
             if state.override_reasons:
                 rec += "कारण: " + "; ".join(state.override_reasons)
-        elif state.safety_status == SafetyLevel.AMBER:
+        elif is_amber_template:
             rec = (
                 f"सावधानी: {state.harbour.name} के निकट समुद्र में मध्यम लहरें हैं। सतर्कता बरतें।"
             )
@@ -1212,17 +1251,24 @@ async def synthesize_response(state: OrchestratorState) -> None:
 
     # ENGLISH DEFAULT
     else:
-        if state.safety_status == SafetyLevel.RED_ALERT:
+        if is_red_template:
             rec = (
                 f"CRITICAL MARITIME DIRECTIVE: DO NOT VENTURE out from {state.harbour.name} for "
                 f"{state.vessel_type.value}! "
             )
             if state.override_reasons:
                 rec += "Violation/Hazard Reasons: " + "; ".join(state.override_reasons)
-        elif state.safety_status == SafetyLevel.AMBER:
+        elif is_amber_template:
+            detail_parts = []
+            if state.weather_report and state.weather_report.safety_status != SafetyLevel.GREEN:
+                detail_parts.append(state.weather_report.advisory_message)
+            if state.override_reasons:
+                detail_parts.extend(state.override_reasons)
+            detail_str = " ".join(detail_parts).strip()
             rec = (
-                f"MARITIME CAUTION: Heightened sea conditions or boundary approach observed for {state.harbour.name}. "
-                f"{state.weather_report.advisory_message if state.weather_report else ''}"
+                f"MARITIME CAUTION: Heightened sea conditions or boundary approach observed for {state.harbour.name} "
+                f"({state.risk_verdict} Risk, Safety Index: {state.sea_venture_safety_index}/100)."
+                + (f" {detail_str}" if detail_str else "")
             )
         else:
             rec = (
@@ -1262,8 +1308,19 @@ async def synthesize_response(state: OrchestratorState) -> None:
                 "and King Seer (Scomberomorus commerson) around thermal fronts."
             )
 
-        if pfz_is_fallback or weather_is_fallback:
-            rec += "\n\n[Data Provenance: Operating on verified offline snapshot. All safety limits, geofences, and boundary alarms remain fully protective.]"
+    if pfz_is_fallback or weather_is_fallback or weather_is_partial_live:
+        fallback_notes = {
+            "ta": "\n\n[தரவு ஆதாரம்: சரிபார்க்கப்பட்ட ஆஃப்லைன் அடிப்படைத் தரவில் (FALLBACK_SNAPSHOT) செயல்படுகிறது. அனைத்து பாதுகாப்பு வரம்புகளும் எல்லை எச்சரிக்கைகளும் முழுமையாகப் பாதுகாப்பாக உள்ளன.]",
+            "ml": "\n\n[ഡാറ്റ ഉറവിടം: പരിശോധിച്ച ഓഫ്‌ലൈൻ അടിസ്ഥാന ഡാറ്റയിൽ (FALLBACK_SNAPSHOT) പ്രവർത്തിക്കുന്നു. എല്ലാ സുരക്ഷാ പരിധികളും അതിർത്തി മുന്നറിയിപ്പുകളും പൂർണ്ണമായും സംരക്ഷിതമാണ്.]",
+            "te": "\n\n[డేటా ఆధారం: ధృవీకరించబడిన ఆఫ్‌లైన్ బేస్‌లైన్ డేటాపై (FALLBACK_SNAPSHOT) పనిచేస్తోంది. అన్ని భద్రతా పరిమితులు మరియు సరిహద్దు హెచ్చరికలు పూర్తిగా రక్షణాత్మకంగా ఉన్నాయి.]",
+            "mr": "\n\n[डेटा स्रोत: प्रमाणित ऑफलाइन बेसलाइन डेटावर (FALLBACK_SNAPSHOT) कार्यरत आहे. सर्व सुरक्षा मर्यादा आणि सीमा इशारे पूर्णपणे संरक्षक आहेत.]",
+            "hi": "\n\n[डेटा स्रोत: सत्यापित ऑफ़लाइन बेसलाइन डेटा (FALLBACK_SNAPSHOT) पर संचालित। सभी सुरक्षा सीमाएं और सीमा चेतावनी पूर्णतः सुरक्षित हैं।]",
+        }
+        if weather_is_partial_live and not weather_is_fallback and not pfz_is_fallback:
+            en_note = "\n\n[Data Provenance: Partial live telemetry (Open-Meteo Marine live waves/swell; Forecast wind/CAPE on verified offline baseline). All safety limits, geofences, and boundary alarms remain fully protective.]"
+        else:
+            en_note = "\n\n[Data Provenance: Operating on verified offline snapshot. All safety limits, geofences, and boundary alarms remain fully protective.]"
+        rec += fallback_notes.get(lang, en_note)
 
     if state.evidence_gaps:
         for gap in state.evidence_gaps:

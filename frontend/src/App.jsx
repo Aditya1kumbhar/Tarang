@@ -43,7 +43,8 @@ export default function App() {
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [refreshDegraded, setRefreshDegraded] = useState(false);
   const [lastUpdatedTime, setLastUpdatedTime] = useState('');
-  const lastLiveSummaryRef = useRef(null);
+  const lastLiveSummaryRef = useRef({});
+  const activeSummaryKeyRef = useRef('');
   const [provenanceInfo, setProvenanceInfo] = useState({
     weather_data_mode: 'LIVE',
     pfz_data_mode: 'LIVE_SATELLITE',
@@ -159,6 +160,7 @@ export default function App() {
   // 3. Fetch Dashboard Summary whenever harbour or vessel type changes
   const fetchDashboardSummary = useCallback(async (harbourId, vessel) => {
     if (!currentUser) return;
+    const summaryKey = `${harbourId}|${vessel}`;
     try {
       const res = await fetch(
         `/api/v1/dashboard-summary?harbour_id=${harbourId}&vessel_type=${vessel}`,
@@ -166,23 +168,44 @@ export default function App() {
       );
       if (res.ok) {
         const data = await res.json();
+        if (activeSummaryKeyRef.current && activeSummaryKeyRef.current !== summaryKey) {
+          return;
+        }
         const incomingIsFallback = data.weather_data_mode === 'FALLBACK_SNAPSHOT';
-        const currentIsLive = lastLiveSummaryRef.current !== null && lastLiveSummaryRef.current.weather_data_mode !== 'FALLBACK_SNAPSHOT';
+        const prevLiveForKey = lastLiveSummaryRef.current[summaryKey] || null;
+        const currentIsLiveForKey =
+          prevLiveForKey !== null && prevLiveForKey.weather_data_mode !== 'FALLBACK_SNAPSHOT';
 
         // When a new summary arrives whose weather_data_mode is FALLBACK_SNAPSHOT
-        // while the currently displayed data is LIVE, keep displaying the last good live payload
-        // and show note: 'Last updated <HH:MM IST>, refresh degraded, showing last live data.'
-        if (incomingIsFallback && currentIsLive) {
+        // while this exact harbour+vessel already has LIVE data cached, keep displaying
+        // this harbour+vessel's last good live payload and flag degraded refresh.
+        if (incomingIsFallback && currentIsLiveForKey) {
+          const prevSst = prevLiveForKey.top_pfz?.sst_c ?? prevLiveForKey.weather?.sst_c ?? null;
+          setLiveWeather({
+            ...prevLiveForKey.weather,
+            ...(prevSst !== null ? { sst_c: prevSst } : {}),
+          });
+          setSafetyStatus(prevLiveForKey.weather?.safety_status || 'GREEN');
+          setSafetyOverrideBanner(prevLiveForKey.safety_override_banner);
+          setProvenanceInfo({
+            weather_data_mode: prevLiveForKey.weather_data_mode || 'LIVE',
+            pfz_data_mode: prevLiveForKey.pfz_data_mode || 'LIVE_SATELLITE',
+            satellite_timestamp: prevLiveForKey.satellite_timestamp || null,
+            weather_timestamp: prevLiveForKey.weather_timestamp || null,
+          });
+          if (prevLiveForKey.map_payload && prevLiveForKey.map_payload.features) {
+            setMapPayload(prevLiveForKey.map_payload);
+          }
           setRefreshDegraded(true);
           setRefreshFailed(false);
           return;
         }
 
-        // Live payload arrived, or initial cold start:
+        // Live payload arrived, or initial cold start for this harbour+vessel:
         if (!incomingIsFallback) {
-          lastLiveSummaryRef.current = data;
-          setRefreshDegraded(false);
+          lastLiveSummaryRef.current[summaryKey] = data;
         }
+        setRefreshDegraded(false);
 
         const sst = data.top_pfz?.sst_c ?? data.weather?.sst_c ?? null;
         setLiveWeather({
@@ -223,6 +246,9 @@ export default function App() {
   // Periodic 120s background refresh loop for the active harbour
   useEffect(() => {
     if (!selectedHarbour || !currentUser) return;
+    activeSummaryKeyRef.current = `${selectedHarbour.id}|${vesselType}`;
+    setRefreshDegraded(false);
+    setRefreshFailed(false);
     fetchDashboardSummary(selectedHarbour.id, vesselType);
     const interval = setInterval(() => {
       fetchDashboardSummary(selectedHarbour.id, vesselType);

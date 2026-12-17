@@ -113,7 +113,7 @@ class MarineDataCache:
         with verified FALLBACK_SNAPSHOT provenance labels.
         """
         metrics = get_fallback_marine_and_weather(harbour.lat, harbour.lon)
-        geofence = check_geofence(harbour.lon, harbour.lat)
+        geofence = check_geofence(harbour.lon, harbour.lat, is_harbour_mooring=True)
 
         weather_by_vessel: Dict[str, WeatherHazardReport] = {}
         for vt in [VesselType.COUNTRY_CRAFT, VesselType.MECHANIZED_TRAWLER]:
@@ -319,7 +319,7 @@ class MarineDataCache:
                 satellite_ts = fallback.satellite_timestamp
                 pfz_computed_at = existing.pfz_computed_at if existing else None
 
-            geofence = check_geofence(harbour.lon, harbour.lat)
+            geofence = check_geofence(harbour.lon, harbour.lat, is_harbour_mooring=True)
 
             entry = HarbourCacheEntry(
                 harbour_id=harbour.id,
@@ -560,7 +560,9 @@ def compute_pfz_zones_sync_fallback(harbour: HarbourInfo) -> PFZReport:
             continue
 
         score, s_sst, s_front, s_chl = calculate_composite_pfz_score(sst, grad, chla)
-        geofence_res = check_geofence(p_lon, p_lat)
+        geofence_res = check_geofence(
+            p_lon, p_lat, origin_lon=harbour.lon, origin_lat=harbour.lat
+        )
         is_safe = not geofence_res.is_violation and geofence_res.alert_level != "CRITICAL"
 
         upwelling_str = (

@@ -59,6 +59,51 @@ def get_fallback_marine_and_weather(lat: float, lon: float) -> Dict[str, Any]:
 _WEATHER_CACHE: Dict[Tuple[float, float, str], Tuple[float, Dict[str, Any]]] = {}
 _WEATHER_CACHE_TTL = 90.0
 
+# Cooldown after Open-Meteo Forecast HTTP 429 to avoid hammering rate-limited endpoint
+_FORECAST_COOLDOWN_UNTIL: float = 0.0
+_FORECAST_COOLDOWN_SECONDS: float = 300.0
+
+
+def _extract_valid_hourly(resp_or_exc: Any, *, is_forecast: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
+    """
+    Validates an Open-Meteo HTTP response or captured exception independently.
+    Sets a 300s Forecast cooldown when Open-Meteo Forecast returns HTTP 429.
+    """
+    global _FORECAST_COOLDOWN_UNTIL
+    if isinstance(resp_or_exc, BaseException):
+        if (
+            is_forecast
+            and isinstance(resp_or_exc, httpx.HTTPStatusError)
+            and resp_or_exc.response is not None
+            and resp_or_exc.response.status_code == 429
+        ):
+            _FORECAST_COOLDOWN_UNTIL = time.monotonic() + _FORECAST_COOLDOWN_SECONDS
+            logger.warning("Open-Meteo Forecast returned HTTP 429; activating %.0fs cooldown.", _FORECAST_COOLDOWN_SECONDS)
+        return None, resp_or_exc if isinstance(resp_or_exc, Exception) else Exception(str(resp_or_exc))
+
+    try:
+        status_code = getattr(resp_or_exc, "status_code", 200)
+        if is_forecast and status_code == 429:
+            _FORECAST_COOLDOWN_UNTIL = time.monotonic() + _FORECAST_COOLDOWN_SECONDS
+            logger.warning("Open-Meteo Forecast returned HTTP 429; activating %.0fs cooldown.", _FORECAST_COOLDOWN_SECONDS)
+            return None, httpx.HTTPStatusError(
+                "429 Too Many Requests",
+                request=getattr(resp_or_exc, "request", None),
+                response=resp_or_exc,
+            )
+        resp_or_exc.raise_for_status()
+        payload = resp_or_exc.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("hourly"), dict):
+            return None, ValueError("Missing hourly payload in Open-Meteo response")
+        return payload, None
+    except httpx.HTTPStatusError as exc:
+        if is_forecast and exc.response is not None and exc.response.status_code == 429:
+            _FORECAST_COOLDOWN_UNTIL = time.monotonic() + _FORECAST_COOLDOWN_SECONDS
+            logger.warning("Open-Meteo Forecast returned HTTP 429; activating %.0fs cooldown.", _FORECAST_COOLDOWN_SECONDS)
+        return None, exc
+    except Exception as exc:
+        return None, exc
+
 
 async def fetch_live_marine_and_weather(
     lat: float,
@@ -69,9 +114,11 @@ async def fetch_live_marine_and_weather(
 ) -> Dict[str, Any]:
     """
     Queries Open-Meteo Marine and Weather APIs concurrently with strict async timeout.
+    Handles Marine and Forecast responses independently: if Marine returns 200 while
+    Forecast returns 429 (or fails / is in 300s cooldown), live Marine wave/swell
+    data is retained and only Forecast fields fall back to climatology.
     Selects, for every variable, the hourly entry whose timestamp in the API time array
     is closest to a target datetime passed into the function (default: current UTC hour).
-    Marine and forecast arrays use the SAME selected index.
     """
     if target_dt is None:
         target_dt = datetime.now(timezone.utc)
@@ -90,16 +137,20 @@ async def fetch_live_marine_and_weather(
         "latitude": lat,
         "longitude": lon,
         "hourly": "wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_period,ocean_current_velocity",
+        "forecast_days": 2,
         "timezone": "UTC",
     }
     forecast_params = {
         "latitude": lat,
         "longitude": lon,
         "hourly": "temperature_2m,wind_speed_10m,wind_gusts_10m,cape,weather_code",
+        "forecast_days": 2,
         "timezone": "UTC",
     }
 
-    async def _fetch():
+    forecast_in_cooldown = time.monotonic() < _FORECAST_COOLDOWN_UNTIL
+
+    async def _fetch() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Exception], Optional[Exception]]:
         should_close = False
         active_client = client
         if active_client is None:
@@ -108,19 +159,29 @@ async def fetch_live_marine_and_weather(
 
         try:
             marine_task = active_client.get(OPEN_METEO_MARINE_URL, params=marine_params)
+            if forecast_in_cooldown:
+                marine_res_list = await asyncio.gather(marine_task, return_exceptions=True)
+                m_data, m_err = _extract_valid_hourly(marine_res_list[0], is_forecast=False)
+                return m_data, None, m_err, RuntimeError("Open-Meteo Forecast skipped during 300s 429 cooldown")
+
             forecast_task = active_client.get(OPEN_METEO_FORECAST_URL, params=forecast_params)
-            marine_resp, forecast_resp = await asyncio.gather(marine_task, forecast_task)
-            marine_resp.raise_for_status()
-            forecast_resp.raise_for_status()
-            return marine_resp.json(), forecast_resp.json()
+            marine_res, forecast_res = await asyncio.gather(
+                marine_task, forecast_task, return_exceptions=True
+            )
+            m_data, m_err = _extract_valid_hourly(marine_res, is_forecast=False)
+            f_data, f_err = _extract_valid_hourly(forecast_res, is_forecast=True)
+            return m_data, f_data, m_err, f_err
         finally:
             if should_close:
                 await active_client.aclose()
 
-    marine_data, forecast_data = await _fetch()
+    marine_data, forecast_data, marine_err, forecast_err = await _fetch()
 
-    m_hourly = marine_data.get("hourly", {})
-    f_hourly = forecast_data.get("hourly", {})
+    if marine_data is None and forecast_data is None:
+        raise marine_err or forecast_err or RuntimeError("Both Open-Meteo Marine and Forecast requests failed")
+
+    m_hourly = marine_data.get("hourly", {}) if marine_data else {}
+    f_hourly = forecast_data.get("hourly", {}) if forecast_data else {}
 
     # Time series alignment: locate index closest to target_dt
     times = m_hourly.get("time") or f_hourly.get("time") or []
@@ -148,25 +209,59 @@ async def fetch_live_marine_and_weather(
             return arr[0]
         return default_val
 
-    # Both marine and forecast use the SAME selected_idx
-    wave_height = _extract(m_hourly.get("wave_height"), 1.1)
-    wave_dir = _extract(m_hourly.get("wave_direction"), 190.0)
-    wave_period = _extract(m_hourly.get("wave_period"), 6.5)
-    swell_height = _extract(m_hourly.get("swell_wave_height"), 0.8)
-    swell_period = _extract(m_hourly.get("swell_wave_period"), 7.5)
-    current_vel = _extract(m_hourly.get("ocean_current_velocity"), 0.3)
+    fb = get_fallback_marine_and_weather(lat, lon) if (marine_data is None or forecast_data is None) else None
 
-    temp_2m = _extract(f_hourly.get("temperature_2m"), 28.5)
-    wind_speed = _extract(f_hourly.get("wind_speed_10m"), 18.0)
-    wind_gusts = _extract(f_hourly.get("wind_gusts_10m"), 24.0)
-    cape = _extract(f_hourly.get("cape"), 300.0)
-    weather_code = _extract(f_hourly.get("weather_code"), 1)
+    if marine_data is not None:
+        wave_height = _extract(m_hourly.get("wave_height"), 1.1)
+        wave_dir = _extract(m_hourly.get("wave_direction"), 190.0)
+        wave_period = _extract(m_hourly.get("wave_period"), 6.5)
+        swell_height = _extract(m_hourly.get("swell_wave_height"), 0.8)
+        swell_period = _extract(m_hourly.get("swell_wave_period"), 7.5)
+        current_vel = _extract(m_hourly.get("ocean_current_velocity"), 0.3)
+    else:
+        assert fb is not None
+        wave_height = fb["wave_height_m"]
+        wave_dir = fb["wave_direction_deg"]
+        wave_period = fb["wave_period_s"]
+        swell_height = fb["swell_wave_height_m"]
+        swell_period = fb["swell_wave_period_s"]
+        current_vel = fb["ocean_current_velocity_ms"]
+
+    if forecast_data is not None:
+        temp_2m = _extract(f_hourly.get("temperature_2m"), 28.5)
+        wind_speed = _extract(f_hourly.get("wind_speed_10m"), 18.0)
+        wind_gusts = _extract(f_hourly.get("wind_gusts_10m"), 24.0)
+        cape = _extract(f_hourly.get("cape"), 300.0)
+        weather_code = _extract(f_hourly.get("weather_code"), 1)
+    else:
+        assert fb is not None
+        logger.warning(
+            "Open-Meteo Forecast unavailable (%s); retaining live Marine telemetry with Forecast climatology fallback.",
+            forecast_err,
+        )
+        temp_2m = fb["temperature_2m_c"]
+        wind_speed = fb["wind_speed_kmh"]
+        wind_gusts = fb["wind_gusts_kmh"]
+        cape = fb["cape_j_kg"]
+        weather_code = fb["weather_code"]
 
     selected_time_str = (
         times[selected_idx]
         if times and selected_idx < len(times)
         else target_dt.isoformat()
     )
+
+    marine_is_live = marine_data is not None
+    forecast_is_live = forecast_data is not None
+    if marine_is_live and forecast_is_live:
+        data_mode = "LIVE"
+        source_label = "Live Open-Meteo Marine & Forecast API"
+    elif marine_is_live:
+        data_mode = "PARTIAL_LIVE"
+        source_label = "Partial Live: Open-Meteo Marine (Live) + Forecast Climatological Fallback"
+    else:
+        data_mode = "PARTIAL_LIVE"
+        source_label = "Partial Live: Marine Climatological Fallback + Open-Meteo Forecast (Live)"
 
     res_dict = {
         "wave_height_m": float(wave_height),
@@ -182,7 +277,10 @@ async def fetch_live_marine_and_weather(
         "weather_code": int(weather_code),
         "timestamp_utc": selected_time_str,
         "selected_hour_index": selected_idx,
-        "source": "Live Open-Meteo Marine & Forecast API",
+        "source": source_label,
+        "data_mode": data_mode,
+        "marine_is_live": marine_is_live,
+        "forecast_is_fallback": not forecast_is_live,
         "is_fallback": False,
     }
     _WEATHER_CACHE[cache_key] = (now, dict(res_dict))
@@ -300,6 +398,15 @@ def assess_vessel_safety(
         msg = f"RED ALERT (DO NOT VENTURE): Unsafe for {vessel_type.value}. Triggered by: " + "; ".join(red_reasons)
         return SafetyLevel.RED_ALERT, msg, is_kallakkadal, is_lightning, True
 
+    safety_index, risk_verdict = calculate_sea_venture_safety_index(metrics, vessel_type)
+
+    if risk_verdict == "EXTREME":
+        msg = (
+            f"RED ALERT (DO NOT VENTURE): Unsafe for {vessel_type.value}. "
+            f"Triggered by: Composite Sea-Venture Safety Index {safety_index}/100 (EXTREME risk)"
+        )
+        return SafetyLevel.RED_ALERT, msg, is_kallakkadal, is_lightning, True
+
     # AMBER CAUTION triggers
     amber_reasons = []
     if wave_h >= thresholds.max_wave_height_amber:
@@ -311,7 +418,14 @@ def assess_vessel_safety(
         msg = f"AMBER ADVISORY (CAUTION): Heightened sea state for {vessel_type.value}. " + "; ".join(amber_reasons)
         return SafetyLevel.AMBER, msg, is_kallakkadal, is_lightning, False
 
-    # GREEN SAFE
+    if risk_verdict == "HIGH":
+        msg = (
+            f"AMBER ADVISORY (CAUTION): Heightened composite sea state for {vessel_type.value} "
+            f"(Safety Index {safety_index}/100, HIGH risk; Wave {wave_h:.1f}m, Wind {wind_spd:.1f} km/h)."
+        )
+        return SafetyLevel.AMBER, msg, is_kallakkadal, is_lightning, False
+
+    # GREEN SAFE (only LOW or MODERATE risk)
     msg = f"GREEN (SAFE): Ocean & atmospheric conditions optimal for {vessel_type.value} operations (Wave {wave_h:.1f}m, Wind {wind_spd:.1f} km/h)."
     return SafetyLevel.GREEN, msg, False, False, False
 
@@ -334,18 +448,21 @@ async def get_weather_marine_report(
         metrics = dict(mock_metrics)
         source = metrics.get("source", "Simulated Maritime Test Rig")
         is_fallback = metrics.get("is_fallback", False)
+        data_mode = metrics.get("data_mode", "FALLBACK_SNAPSHOT" if is_fallback else "LIVE")
         confidence = 1.0
     else:
         try:
             metrics = await fetch_live_marine_and_weather(lat, lon, target_dt=target_dt, client=client)
             source = metrics["source"]
-            is_fallback = False
-            confidence = 0.95
+            is_fallback = bool(metrics.get("is_fallback", False))
+            data_mode = metrics.get("data_mode", "LIVE")
+            confidence = 0.88 if data_mode == "PARTIAL_LIVE" else 0.95
         except Exception as e:
             logger.warning("Live weather API failed (%s), switching to fallback climatology for (%s, %s)", e, lat, lon)
             metrics = get_fallback_marine_and_weather(lat, lon)
             source = metrics["source"]
             is_fallback = True
+            data_mode = "FALLBACK_SNAPSHOT"
             confidence = 0.82
 
     safety_status, advisory, is_kallakkadal, is_lightning, cb_triggered = assess_vessel_safety(
@@ -353,17 +470,42 @@ async def get_weather_marine_report(
     )
     safety_index, risk_verdict = calculate_sea_venture_safety_index(metrics, vessel_type)
 
+    if data_mode == "PARTIAL_LIVE":
+        marine_live = metrics.get("marine_is_live", True)
+        forecast_fb = metrics.get("forecast_is_fallback", True)
+        if marine_live and forecast_fb:
+            source_sensor = "Live Open-Meteo Marine + Climatological Wind/CAPE Baseline"
+            anomaly_note = (
+                "Open-Meteo Marine live wave/swell telemetry active; "
+                "Forecast wind/gusts/CAPE/temp fell back to climatological baseline"
+            )
+        else:
+            source_sensor = "Climatological Marine Baseline + Live Open-Meteo Forecast"
+            anomaly_note = (
+                "Open-Meteo Forecast live wind/CAPE active; "
+                "Marine wave/swell fell back to climatological baseline"
+            )
+        confidence_tier = "Medium"
+    elif is_fallback:
+        source_sensor = "Climatological Regional Baseline"
+        anomaly_note = "Deterministic vessel safety engine evaluated without generative extrapolation"
+        confidence_tier = "Medium"
+    else:
+        source_sensor = "Live Open-Meteo GFS/ECMWF"
+        anomaly_note = "Deterministic vessel safety engine evaluated without generative extrapolation"
+        confidence_tier = "Higher"
+
     evidence_entry = EvidenceLedgerEntry(
         parameter_name="Significant Wave Height & Coastal Surface Wind",
-        source_sensor="Live Open-Meteo GFS/ECMWF" if not is_fallback else "Climatological Regional Baseline",
+        source_sensor=source_sensor,
         platform_mission="Open-Meteo Marine & Forecast APIs",
         timestamp_utc=metrics.get("timestamp_utc", datetime.now(timezone.utc).isoformat()),
         spatial_resolution="5.0 km coastal grid",
-        confidence_tier="Higher" if not is_fallback else "Medium",
-        data_mode="FALLBACK_SNAPSHOT" if is_fallback else "LIVE",
+        confidence_tier=confidence_tier,
+        data_mode=data_mode,
         freshness_age_minutes=0.0 if not is_fallback else 120.0,
         station_id=f"IN-{harbour_id.upper()[:4]}-MET",
-        anomaly_note="Deterministic vessel safety engine evaluated without generative extrapolation",
+        anomaly_note=anomaly_note,
     )
 
     provenance = ProvenanceMetadata(
@@ -380,6 +522,9 @@ async def get_weather_marine_report(
             "cape_j_kg": metrics["cape_j_kg"],
             "ocean_current_velocity_ms": metrics["ocean_current_velocity_ms"],
             "is_fallback": is_fallback,
+            "data_mode": data_mode,
+            "marine_is_live": metrics.get("marine_is_live", not is_fallback),
+            "forecast_is_fallback": metrics.get("forecast_is_fallback", is_fallback),
             "sea_venture_safety_index": safety_index,
             "risk_verdict": risk_verdict,
         },
