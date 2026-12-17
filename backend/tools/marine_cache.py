@@ -244,6 +244,7 @@ class MarineDataCache:
                     return leg_err
 
             async def _fetch_weather_both() -> Tuple[Any, Any]:
+                fetch_dt = datetime.now(timezone.utc)
                 try:
                     res_cc = await get_weather_marine_report(
                         lat=harbour.lat,
@@ -251,6 +252,7 @@ class MarineDataCache:
                         harbour_id=harbour.id,
                         harbour_name=harbour.name,
                         vessel_type=VesselType.COUNTRY_CRAFT,
+                        target_dt=fetch_dt,
                     )
                 except Exception as cc_err:
                     return cc_err, cc_err
@@ -267,6 +269,7 @@ class MarineDataCache:
                             harbour_name=harbour.name,
                             vessel_type=VesselType.MECHANIZED_TRAWLER,
                             mock_metrics=get_fallback_marine_and_weather(harbour.lat, harbour.lon),
+                            target_dt=fetch_dt,
                         )
                     else:
                         # Reuses _WEATHER_CACHE populated by COUNTRY_CRAFT above with zero extra HTTP calls
@@ -276,6 +279,7 @@ class MarineDataCache:
                             harbour_id=harbour.id,
                             harbour_name=harbour.name,
                             vessel_type=VesselType.MECHANIZED_TRAWLER,
+                            target_dt=fetch_dt,
                         )
                 except Exception as tr_err:
                     res_tr = tr_err
@@ -316,7 +320,7 @@ class MarineDataCache:
 
             existing_weather_live = (
                 existing is not None
-                and existing.weather_data_mode == "LIVE"
+                and existing.weather_data_mode in ("LIVE", "PARTIAL_LIVE")
                 and VesselType.COUNTRY_CRAFT.value in existing.weather_by_vessel
             )
             cc_report = res_cc if isinstance(res_cc, WeatherHazardReport) else None
@@ -342,7 +346,7 @@ class MarineDataCache:
 
             existing_tr_live = (
                 existing is not None
-                and existing.weather_data_mode == "LIVE"
+                and existing.weather_data_mode in ("LIVE", "PARTIAL_LIVE")
                 and VesselType.MECHANIZED_TRAWLER.value in existing.weather_by_vessel
             )
             tr_report = res_tr if isinstance(res_tr, WeatherHazardReport) else None

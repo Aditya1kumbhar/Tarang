@@ -201,9 +201,9 @@ def check_geofence(
         alert_level = "WARNING"
         is_violation = False
         directive = (
-            f"HARBOUR MOORING ADVISORY: Landing jetty lies inside/adjacent to '{inside_mpa_name}'. "
-            "Sanctuary no-take regulations apply offshore; avoid fishing or unauthorized motorized "
-            "transit inside protected waters."
+            f"HARBOUR MOORING CAUTION (MOORING EXEMPT): Landing jetty is sanctuary adjacent to '{inside_mpa_name}'. "
+            "Harbour mooring is exempt from offshore boundary restrictions; exercise caution and avoid "
+            "fishing or unauthorized motorized transit inside offshore protected waters."
         )
     elif inside_mpa:
         alert_level = "CRITICAL"
@@ -238,6 +238,21 @@ def check_geofence(
             f"({min_dist_km:.1f} km). Safe navigation zone."
         )
 
+    mooring_exempt = bool(inside_mpa and is_harbour_mooring and not route_crossed_imbl)
+    reasoning_trace = (
+        (
+            f"Evaluated WGS84 geodesic boundary status for harbour mooring point: "
+            f"sanctuary adjacent to {closest_boundary_name} (mooring exempt, caution advisory only). "
+            f"Alert status: {alert_level}."
+        )
+        if mooring_exempt
+        else (
+            f"Evaluated WGS84 geodesic distance to all cached IMBL segments and MPA polygons. "
+            f"Closest feature: {closest_boundary_name} ({min_dist_nm:.2f} NM). "
+            f"Alert status: {alert_level}."
+        )
+    )
+
     provenance = ProvenanceMetadata(
         source_dataset="India IMBL & MPA Geofence Master Registry (Official MoEFCC & MEA Coordinates)",
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -248,14 +263,11 @@ def check_geofence(
             "distance_nm": round(min_dist_nm, 3),
             "inside_mpa": inside_mpa,
             "is_harbour_mooring": is_harbour_mooring,
+            "mooring_exempt": mooring_exempt,
             "boundary_type": closest_boundary_type.value if closest_boundary_type else None,
             "boundary_name": closest_boundary_name,
         },
-        reasoning_trace=(
-            f"Evaluated WGS84 geodesic distance to all cached IMBL segments and MPA polygons. "
-            f"Closest feature: {closest_boundary_name} ({min_dist_nm:.2f} NM). "
-            f"Alert status: {alert_level}."
-        ),
+        reasoning_trace=reasoning_trace,
         confidence_score=1.0,
     )
 

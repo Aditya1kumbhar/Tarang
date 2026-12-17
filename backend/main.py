@@ -60,11 +60,13 @@ from backend.schemas.models import (
     DashboardSummaryResponse,
     DistrictBoardResponse,
     DistrictHarbourSummary,
+    GeofenceAssessment,
     HarbourID,
     HarbourInfo,
     SafetyLevel,
     ScenarioType,
     VesselType,
+    WeatherHazardReport,
 )
 from backend.tools.geospatial_tool import check_geofence
 from backend.tools.marine_cache import (
@@ -446,6 +448,74 @@ async def list_harbours(request: Request, current_user: UserSession = Depends(ge
 _LAST_DASHBOARD_SUMMARIES: Dict[Tuple[str, str], DashboardSummaryResponse] = {}
 
 
+def _apply_geofence_safety_floor(
+    safety_status: SafetyLevel,
+    safety_index: int,
+    risk_verdict: str,
+    cb_triggered: bool,
+    geofence: GeofenceAssessment,
+) -> Tuple[SafetyLevel, int, str, bool, Optional[str]]:
+    """Applies the same deterministic geofence safety floor as SafetyCircuitBreaker."""
+    verdict_upper = (risk_verdict or "").strip().upper()
+    if (
+        cb_triggered
+        or safety_status == SafetyLevel.RED_ALERT
+        or verdict_upper == "EXTREME"
+        or geofence.is_violation
+        or geofence.alert_level == "CRITICAL"
+    ):
+        return (
+            SafetyLevel.RED_ALERT,
+            max(safety_index, 92),
+            "EXTREME",
+            True,
+            get_safety_override_banner("RED_ALERT", "en"),
+        )
+    if (
+        safety_status == SafetyLevel.AMBER
+        or verdict_upper == "HIGH"
+        or geofence.alert_level == "WARNING"
+    ):
+        new_verdict = "MODERATE" if verdict_upper == "LOW" else risk_verdict
+        return (
+            SafetyLevel.AMBER,
+            max(safety_index, 35),
+            new_verdict,
+            False,
+            get_safety_override_banner("AMBER", "en"),
+        )
+    return safety_status, safety_index, risk_verdict, False, None
+
+
+def _weather_with_geofence_floor(
+    weather: WeatherHazardReport,
+    geofence: GeofenceAssessment,
+) -> Tuple[WeatherHazardReport, Optional[str]]:
+    """Returns a non-mutating copy of weather aligned with geofence escalation and its banner."""
+    eff_status, eff_index, eff_verdict, eff_cb, safety_override = _apply_geofence_safety_floor(
+        weather.safety_status,
+        weather.sea_venture_safety_index,
+        weather.risk_verdict,
+        weather.circuit_breaker_triggered,
+        geofence,
+    )
+    if (
+        eff_status != weather.safety_status
+        or eff_index != weather.sea_venture_safety_index
+        or eff_verdict != weather.risk_verdict
+        or eff_cb != weather.circuit_breaker_triggered
+    ):
+        weather = weather.model_copy(
+            update={
+                "safety_status": eff_status,
+                "sea_venture_safety_index": eff_index,
+                "risk_verdict": eff_verdict,
+                "circuit_breaker_triggered": eff_cb,
+            }
+        )
+    return weather, safety_override
+
+
 def _build_fallback_dashboard_summary(
     harbour: HarbourInfo, vessel_type: VesselType
 ) -> DashboardSummaryResponse:
@@ -501,12 +571,7 @@ def _build_fallback_dashboard_summary(
     pfz_report = compute_pfz_zones_sync_fallback(harbour)
     top_pfz = pfz_report.top_recommendation
     geofence = check_geofence(harbour.lon, harbour.lat, is_harbour_mooring=True)
-
-    safety_override = None
-    if weather.safety_status == SafetyLevel.RED_ALERT or geofence.alert_level == "CRITICAL":
-        safety_override = get_safety_override_banner("RED_ALERT", "en")
-    elif weather.safety_status == SafetyLevel.AMBER or geofence.alert_level == "WARNING":
-        safety_override = get_safety_override_banner("AMBER", "en")
+    weather, safety_override = _weather_with_geofence_floor(weather, geofence)
 
     map_features = [
         {
@@ -583,12 +648,8 @@ async def _compute_dashboard_summary_impl(
         harbour.lon, harbour.lat, is_harbour_mooring=True
     )
 
-    # 4. Maritime Safety Override Banner
-    safety_override = None
-    if weather.safety_status == SafetyLevel.RED_ALERT or geofence.alert_level == "CRITICAL":
-        safety_override = get_safety_override_banner("RED_ALERT", "en")
-    elif weather.safety_status == SafetyLevel.AMBER or geofence.alert_level == "WARNING":
-        safety_override = get_safety_override_banner("AMBER", "en")
+    # 4. Maritime Safety Override Banner & Index Alignment
+    weather, safety_override = _weather_with_geofence_floor(weather, geofence)
 
     # 5. Build Map Payload
     map_features = [
@@ -751,11 +812,13 @@ async def get_district_board(
             wind_spd = metrics["wind_speed_kmh"]
             geofence = check_geofence(h.lon, h.lat, is_harbour_mooring=True)
 
-        if geofence.is_violation or geofence.alert_level == "CRITICAL":
-            safety_index = max(safety_index, 92)
-            risk_verdict = "EXTREME"
-            safety_status = SafetyLevel.RED_ALERT
-            cb_triggered = True
+        safety_status, safety_index, risk_verdict, cb_triggered, _ = _apply_geofence_safety_floor(
+            safety_status,
+            safety_index,
+            risk_verdict,
+            cb_triggered,
+            geofence,
+        )
 
         summaries.append(
             DistrictHarbourSummary(
