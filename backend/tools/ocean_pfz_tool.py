@@ -38,6 +38,7 @@ from backend.tools.geospatial_tool import (
     check_geofence,
 )
 from backend.tools.satellite_erddap import (
+    clear_raw_grid_caches,
     fetch_chl_grid,
     fetch_sst_grid,
 )
@@ -195,6 +196,7 @@ def merge_sst_and_chl(
 ) -> List[Dict[str, Any]]:
     """
     Attaches chlorophyll by nearest neighbour from chl_points to sst_points.
+    Uses chunked vectorized NumPy distance computation to limit peak memory.
     If nearest distance > max_dist_deg (0.15 deg), drops the point.
     Computes sst_gradient_c_per_km via finite differences on the SST grid.
     """
@@ -203,41 +205,148 @@ def merge_sst_and_chl(
 
     gradients = compute_finite_difference_gradients(sst_points)
 
-    chl_coords = np.array([[c["lat"], c["lon"]] for c in chl_points])
-    chl_vals = np.array([c["chla_mg_m3"] for c in chl_points])
+    sst_coords = np.array([[p["lat"], p["lon"]] for p in sst_points], dtype=np.float64)
+    chl_coords = np.array([[c["lat"], c["lon"]] for c in chl_points], dtype=np.float64)
+    chl_vals = np.array([c["chla_mg_m3"] for c in chl_points], dtype=np.float64)
+    max_dist_sq = max_dist_deg * max_dist_deg
 
     merged: List[Dict[str, Any]] = []
+    chunk_size = 256
+    chl_lats = chl_coords[:, 0]
+    chl_lons = chl_coords[:, 1]
 
-    for idx, sst_pt in enumerate(sst_points):
-        p_lat = sst_pt["lat"]
-        p_lon = sst_pt["lon"]
-        sst = float(sst_pt["sst_c"])
+    for start in range(0, len(sst_points), chunk_size):
+        end = min(start + chunk_size, len(sst_points))
+        s_chunk = sst_coords[start:end]
+        dlat = s_chunk[:, 0:1] - chl_lats
+        dlon = s_chunk[:, 1:2] - chl_lons
+        dists_sq = dlat * dlat + dlon * dlon
+        min_indices = np.argmin(dists_sq, axis=1)
+        min_dists_sq = dists_sq[np.arange(end - start), min_indices]
 
-        # Nearest neighbour search in degrees
-        diff = chl_coords - np.array([p_lat, p_lon])
-        dists_sq = np.sum(diff**2, axis=1)
-        min_idx = int(np.argmin(dists_sq))
-        min_dist = math.sqrt(float(dists_sq[min_idx]))
+        for local_i in range(end - start):
+            if float(min_dists_sq[local_i]) > max_dist_sq:
+                continue
+            idx = start + local_i
+            sst_pt = sst_points[idx]
+            p_lat = sst_pt["lat"]
+            p_lon = sst_pt["lon"]
+            sst = float(sst_pt["sst_c"])
+            chla = float(chl_vals[int(min_indices[local_i])])
+            grad = gradients.get((round(p_lat, 4), round(p_lon, 4)), 0.15)
 
-        if min_dist > max_dist_deg:
-            # Distance exceeds 0.15 deg: drop the point
-            continue
-
-        chla = float(chl_vals[min_idx])
-        grad = gradients.get((round(p_lat, 4), round(p_lon, 4)), 0.15)
-
-        merged.append({
-            "sector": f"pfz_sat_{idx + 1}",
-            "lat": p_lat,
-            "lon": p_lon,
-            "sst_c": sst,
-            "chla_mg_m3": chla,
-            "sst_gradient_c_per_km": grad,
-            "depth_m": 25.0,
-            "timestamp": sst_pt.get("timestamp"),
-        })
+            merged.append({
+                "sector": f"pfz_sat_{idx + 1}",
+                "lat": p_lat,
+                "lon": p_lon,
+                "sst_c": sst,
+                "chla_mg_m3": chla,
+                "sst_gradient_c_per_km": grad,
+                "depth_m": 25.0,
+                "timestamp": sst_pt.get("timestamp"),
+            })
 
     return merged
+
+
+def _build_pfz_candidate(
+    harbour: HarbourInfo,
+    idx: int,
+    pt: Dict[str, Any],
+    dist_km: float,
+    dist_nm: float,
+    bearing_deg: float,
+    cardinal: str,
+    score: float,
+    data_mode: str,
+    satellite_timestamp: Optional[str],
+    is_custom: bool,
+) -> PFZCandidate:
+    """Evaluates geofence safety and builds PFZCandidate + EvidenceLedgerEntry for a selected point."""
+    p_lat = pt["lat"]
+    p_lon = pt["lon"]
+    sst = pt["sst_c"]
+    chla = pt["chla_mg_m3"]
+    grad = pt.get("sst_gradient_c_per_km", 0.15)
+    depth = pt.get("depth_m", 25.0)
+
+    geofence_res = check_geofence(
+        p_lon, p_lat, origin_lon=harbour.lon, origin_lat=harbour.lat
+    )
+    is_safe = not geofence_res.is_violation and geofence_res.alert_level != "CRITICAL"
+
+    upwelling_str = (
+        f"Active upwelling front ({grad:.2f}°C/km)"
+        if grad >= PFZ_FRONT_GRADIENT_THRESHOLD
+        else f"Moderate thermal gradient ({grad:.2f}°C/km)"
+    )
+    chl_str = f"Chl-a at {chla:.2f} mg/m³ supports dense planktonic forage"
+    sst_str = f"SST {sst:.1f}°C optimal for pelagic teleosts"
+    if not is_safe:
+        safety_note = f" [RESTRICTED: Within {geofence_res.distance_nm:.1f} NM of {geofence_res.boundary_name}]"
+    else:
+        safety_note = " [Clear of maritime geofences]"
+    rationale = f"{upwelling_str}; {chl_str}; {sst_str}.{safety_note}"
+
+    zone_id = pt.get("sector", f"zone_{idx + 1}")
+    front_cat = (
+        "Cayula-Cornillon Bimodal Water Mass Front"
+        if grad >= 0.18
+        else "Moderate Thermal Gradient Front"
+    )
+    conf_tier = (
+        "Higher Possibility (Co-located Front & Chl-a)"
+        if score >= 75.0
+        else ("Medium Possibility" if score >= 50.0 else "Lower Possibility")
+    )
+
+    if data_mode == "LIVE_SATELLITE":
+        evidence_entry = EvidenceLedgerEntry(
+            parameter_name="Biophysical PFZ & Thermal Front",
+            source_sensor="NOAA Coral Reef Watch (CRW) SST + VIIRS Chl-a",
+            platform_mission="NOAA CoastWatch ERDDAP (NESDIS VIIRS & CRW)",
+            timestamp_utc=satellite_timestamp or datetime.now(timezone.utc).isoformat(),
+            spatial_resolution="5.0 km (CRW SST) / 9.0 km (VIIRS Chl-a)",
+            confidence_tier=conf_tier,
+            data_mode="LIVE_SATELLITE",
+            freshness_age_minutes=0.0,
+            station_id=f"PFZ-{zone_id.upper()}",
+            anomaly_note="Live NOAA CoastWatch ERDDAP daily satellite feed. SST thermal gradient computed via finite differences.",
+        )
+    else:
+        evidence_entry = EvidenceLedgerEntry(
+            parameter_name="Biophysical PFZ & Thermal Front",
+            source_sensor="Bundled offline snapshot (static)" if not is_custom else "Custom Test Fixture",
+            platform_mission="Bundled Indian Ocean Baseline Grid" if not is_custom else "Test Platform",
+            timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            spatial_resolution="Climatological baseline grid",
+            confidence_tier=conf_tier,
+            data_mode="FALLBACK_SNAPSHOT" if not is_custom else "LIVE",
+            freshness_age_minutes=120.0,
+            station_id=f"PFZ-{zone_id.upper()}",
+            anomaly_note="NOAA ERDDAP live satellite unreachable; fell back to bundled offline static snapshot.",
+        )
+
+    return PFZCandidate(
+        zone_id=zone_id,
+        latitude=p_lat,
+        longitude=p_lon,
+        bearing_deg=bearing_deg,
+        bearing_cardinal=cardinal,
+        distance_km=dist_km,
+        distance_nm=dist_nm,
+        depth_m=depth,
+        sst_c=sst,
+        chla_mg_m3=chla,
+        sst_gradient_c_per_km=grad,
+        pfz_score=score,
+        biological_rationale=rationale,
+        is_geofence_safe=is_safe,
+        front_category=front_cat,
+        persistence_days=7,
+        confidence_tier=conf_tier,
+        evidence_ledger_entry=evidence_entry,
+    )
 
 
 def _build_pfz_report_sync(
@@ -251,122 +360,53 @@ def _build_pfz_report_sync(
     is_custom: bool,
 ) -> PFZReport:
     """Synchronous CPU-bound PFZ scoring and geofence quarantine (runs off event loop)."""
-    candidates: List[PFZCandidate] = []
+    # 1. Filter 8-125 km offshore and compute lightweight scalar score BEFORE geofence/model instantiation
+    scored_entries: List[Tuple[float, int, Dict[str, Any], float, float, float, str]] = []
 
     for idx, pt in enumerate(grid_points):
-        p_lat = pt["lat"]
-        p_lon = pt["lon"]
-        sst = pt["sst_c"]
-        chla = pt["chla_mg_m3"]
-        grad = pt.get("sst_gradient_c_per_km", 0.15)
-        depth = pt.get("depth_m", 25.0)
-
         dist_km, dist_nm, bearing_deg, cardinal = calculate_distance_and_bearing(
-            harbour.lon, harbour.lat, p_lon, p_lat
+            harbour.lon, harbour.lat, pt["lon"], pt["lat"]
         )
-
-        # Strict offshore operational range (8 km to 125 km)
         if dist_km < 8.0 or dist_km > 125.0:
             continue
 
-        score, s_sst, s_front, s_chl = calculate_composite_pfz_score(sst, grad, chla)
-
-        # Geofence safety check (IMBL crossing from harbour origin + MPA polygons)
-        geofence_res = check_geofence(
-            p_lon, p_lat, origin_lon=harbour.lon, origin_lat=harbour.lat
+        score, _, _, _ = calculate_composite_pfz_score(
+            pt["sst_c"], pt.get("sst_gradient_c_per_km", 0.15), pt["chla_mg_m3"]
         )
-        is_safe = not geofence_res.is_violation and geofence_res.alert_level != "CRITICAL"
+        scored_entries.append((score, idx, pt, dist_km, dist_nm, bearing_deg, cardinal))
 
-        # Construct biological rationale
-        upwelling_str = (
-            f"Active upwelling front ({grad:.2f}°C/km)"
-            if grad >= PFZ_FRONT_GRADIENT_THRESHOLD
-            else f"Moderate thermal gradient ({grad:.2f}°C/km)"
-        )
-        chl_str = f"Chl-a at {chla:.2f} mg/m³ supports dense planktonic forage"
-        sst_str = f"SST {sst:.1f}°C optimal for pelagic teleosts"
+    # 2. Sort lightweight entries by score descending (preserving input order on ties like Python's Timsort)
+    scored_entries.sort(key=lambda item: item[0], reverse=True)
 
-        if not is_safe:
-            safety_note = f" [RESTRICTED: Within {geofence_res.distance_nm:.1f} NM of {geofence_res.boundary_name}]"
-        else:
-            safety_note = " [Clear of maritime geofences]"
+    # 3. Instantiate PFZCandidate / EvidenceLedgerEntry and check geofence ONLY for top max_candidates
+    #    (plus scan further only if needed to locate the highest-scoring geofence-safe recommendation).
+    top_candidates: List[PFZCandidate] = []
+    top_rec: Optional[PFZCandidate] = None
+    limit = max(0, int(max_candidates))
 
-        rationale = f"{upwelling_str}; {chl_str}; {sst_str}.{safety_note}"
-
-        zone_id = pt.get("sector", f"zone_{idx+1}")
-        front_cat = (
-            "Cayula-Cornillon Bimodal Water Mass Front"
-            if grad >= 0.18
-            else "Moderate Thermal Gradient Front"
-        )
-        conf_tier = (
-            "Higher Possibility (Co-located Front & Chl-a)"
-            if score >= 75.0
-            else ("Medium Possibility" if score >= 50.0 else "Lower Possibility")
-        )
-
-        if data_mode == "LIVE_SATELLITE":
-            evidence_entry = EvidenceLedgerEntry(
-                parameter_name="Biophysical PFZ & Thermal Front",
-                source_sensor="NOAA Coral Reef Watch (CRW) SST + VIIRS Chl-a",
-                platform_mission="NOAA CoastWatch ERDDAP (NESDIS VIIRS & CRW)",
-                timestamp_utc=satellite_timestamp or datetime.now(timezone.utc).isoformat(),
-                spatial_resolution="5.0 km (CRW SST) / 9.0 km (VIIRS Chl-a)",
-                confidence_tier=conf_tier,
-                data_mode="LIVE_SATELLITE",
-                freshness_age_minutes=0.0,
-                station_id=f"PFZ-{zone_id.upper()}",
-                anomaly_note="Live NOAA CoastWatch ERDDAP daily satellite feed. SST thermal gradient computed via finite differences.",
-            )
-        else:
-            evidence_entry = EvidenceLedgerEntry(
-                parameter_name="Biophysical PFZ & Thermal Front",
-                source_sensor="Bundled offline snapshot (static)" if not is_custom else "Custom Test Fixture",
-                platform_mission="Bundled Indian Ocean Baseline Grid" if not is_custom else "Test Platform",
-                timestamp_utc=datetime.now(timezone.utc).isoformat(),
-                spatial_resolution="Climatological baseline grid",
-                confidence_tier=conf_tier,
-                data_mode="FALLBACK_SNAPSHOT" if not is_custom else "LIVE",
-                freshness_age_minutes=120.0,
-                station_id=f"PFZ-{zone_id.upper()}",
-                anomaly_note="NOAA ERDDAP live satellite unreachable; fell back to bundled offline static snapshot.",
-            )
-
-        candidate = PFZCandidate(
-            zone_id=zone_id,
-            latitude=p_lat,
-            longitude=p_lon,
-            bearing_deg=bearing_deg,
-            bearing_cardinal=cardinal,
-            distance_km=dist_km,
-            distance_nm=dist_nm,
-            depth_m=depth,
-            sst_c=sst,
-            chla_mg_m3=chla,
-            sst_gradient_c_per_km=grad,
-            pfz_score=score,
-            biological_rationale=rationale,
-            is_geofence_safe=is_safe,
-            front_category=front_cat,
-            persistence_days=7,
-            confidence_tier=conf_tier,
-            evidence_ledger_entry=evidence_entry,
-        )
-        candidates.append(candidate)
-
-    # Sort candidates by pfz_score descending
-    candidates.sort(key=lambda c: c.pfz_score, reverse=True)
-
-    # Pick top recommendation: highest scoring geofence-safe zone
-    top_rec = None
-    for cand in candidates:
-        if cand.is_geofence_safe:
-            top_rec = cand
+    for rank, (score, idx, pt, dist_km, dist_nm, bearing_deg, cardinal) in enumerate(scored_entries):
+        if rank >= limit and top_rec is not None:
             break
+        cand = _build_pfz_candidate(
+            harbour=harbour,
+            idx=idx,
+            pt=pt,
+            dist_km=dist_km,
+            dist_nm=dist_nm,
+            bearing_deg=bearing_deg,
+            cardinal=cardinal,
+            score=score,
+            data_mode=data_mode,
+            satellite_timestamp=satellite_timestamp,
+            is_custom=is_custom,
+        )
+        if rank < limit:
+            top_candidates.append(cand)
+        if top_rec is None and cand.is_geofence_safe:
+            top_rec = cand
 
-    # If all candidates are unsafe, fall back to top scored candidate with clear alert
-    if top_rec is None and candidates:
-        top_rec = candidates[0]
+    if top_rec is None and top_candidates:
+        top_rec = top_candidates[0]
 
     provenance = ProvenanceMetadata(
         source_dataset=dataset_name,
@@ -378,23 +418,23 @@ def _build_pfz_report_sync(
         coordinates=[harbour.lat, harbour.lon],
         metrics={
             "harbour_id": harbour_id,
-            "evaluated_candidate_count": len(candidates),
+            "evaluated_candidate_count": len(scored_entries),
             "top_score": top_rec.pfz_score if top_rec else 0.0,
             "top_zone_id": top_rec.zone_id if top_rec else None,
             "top_zone_safe": top_rec.is_geofence_safe if top_rec else False,
             "data_mode": data_mode,
         },
         reasoning_trace=(
-            f"Calculated PFZ composite index for {len(candidates)} offshore grid points. "
+            f"Calculated PFZ composite index for {len(scored_entries)} offshore grid points. "
             f"Applied weights: Front Gradient (40%), Chlorophyll-a (35%), SST (25%). "
-            f"Cross-referenced each point with IMBL and MPA geofence polygons."
+            f"Cross-referenced top candidates with IMBL and MPA geofence polygons."
         ),
         confidence_score=0.96 if data_mode == "LIVE_SATELLITE" else 0.82,
     )
 
     return PFZReport(
         harbour_id=harbour_id,
-        candidates=candidates[:max_candidates],
+        candidates=top_candidates,
         top_recommendation=top_rec,
         provenance=provenance,
         data_mode=data_mode,
@@ -470,17 +510,21 @@ async def compute_pfz_zones(
             data_mode = "FALLBACK_SNAPSHOT"
             satellite_timestamp = None
 
-    return await asyncio.to_thread(
-        _build_pfz_report_sync,
-        harbour,
-        harbour_id,
-        max_candidates,
-        grid_points,
-        dataset_name,
-        data_mode,
-        satellite_timestamp,
-        custom_points is not None,
-    )
+    try:
+        return await asyncio.to_thread(
+            _build_pfz_report_sync,
+            harbour,
+            harbour_id,
+            max_candidates,
+            grid_points,
+            dataset_name,
+            data_mode,
+            satellite_timestamp,
+            custom_points is not None,
+        )
+    finally:
+        if data_mode == "LIVE_SATELLITE":
+            clear_raw_grid_caches()
 
 
 def compute_pfz_zones_sync(

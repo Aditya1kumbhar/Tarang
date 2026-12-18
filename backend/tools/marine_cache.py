@@ -34,6 +34,7 @@ from backend.tools.ocean_pfz_tool import compute_pfz_zones, load_harbours_dict
 from backend.tools.weather_marine_tool import (
     assess_vessel_safety,
     calculate_sea_venture_safety_index,
+    get_cached_hourly_48h,
     get_fallback_marine_and_weather,
     get_weather_marine_report,
 )
@@ -77,6 +78,7 @@ class HarbourCacheEntry:
     weather_timestamp: Optional[str] = None
     satellite_timestamp: Optional[str] = None
     pfz_computed_at: Optional[datetime] = None
+    hourly_forecast_48h: Optional[Dict[str, Any]] = None
 
 
 class MarineDataCache:
@@ -396,6 +398,10 @@ class MarineDataCache:
 
             geofence = check_geofence(harbour.lon, harbour.lat, is_harbour_mooring=True)
 
+            hourly_48h = get_cached_hourly_48h(harbour.lat, harbour.lon)
+            if hourly_48h is None and existing is not None and existing_weather_live:
+                hourly_48h = existing.hourly_forecast_48h
+
             entry = HarbourCacheEntry(
                 harbour_id=harbour.id,
                 harbour=harbour,
@@ -409,6 +415,7 @@ class MarineDataCache:
                 weather_timestamp=weather_ts,
                 satellite_timestamp=satellite_ts,
                 pfz_computed_at=pfz_computed_at,
+                hourly_forecast_48h=hourly_48h,
             )
             async with self._lock:
                 self._entries[harbour.id.lower()] = entry

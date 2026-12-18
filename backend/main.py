@@ -7,6 +7,7 @@ dashboard summaries, and maritime safety overrides with strict security guardrai
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, time as dt_time, timedelta, timezone
+import functools
 import hashlib
 import json
 import logging
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
@@ -68,6 +70,7 @@ from backend.schemas.models import (
     WeatherHazardReport,
 )
 from backend.tools.geospatial_tool import check_geofence
+from backend.tools.cache_utils import BoundedTTLCache
 from backend.tools.marine_cache import (
     compute_pfz_zones_sync_fallback,
     marine_cache,
@@ -133,6 +136,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
 # ==============================================================================
@@ -898,22 +902,39 @@ async def get_demo_scenario(
     return await run_orchestrator(req)
 
 
+@functools.lru_cache(maxsize=4)
+def _load_geofence_geojson(path_str: str) -> Dict[str, Any]:
+    with open(path_str, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 @app.get("/api/v1/geofences/imbl", summary="Get IMBL GeoJSON", tags=["Geofences"])
 async def get_imbl_geofence(request: Request, current_user: UserSession = Depends(get_current_user)) -> Dict[str, Any]:
     """Returns Indo-Sri Lanka and Indo-Pak IMBL boundaries as GeoJSON."""
-    with open(IMBL_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return _load_geofence_geojson(str(IMBL_FILE))
 
 
 @app.get("/api/v1/geofences/mpa", summary="Get MPA GeoJSON", tags=["Geofences"])
 async def get_mpa_geofence(request: Request, current_user: UserSession = Depends(get_current_user)) -> Dict[str, Any]:
     """Returns Marine Protected Area polygons as GeoJSON."""
-    with open(MPA_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    return _load_geofence_geojson(str(MPA_FILE))
 
 
-# In-memory 5-minute response cache for identical queries (AI_COST_GUARDRAILS Requirement)
-_CHAT_CACHE: Dict[str, Tuple[float, ChatResponse]] = {}
+# Bounded LRU+TTL 5-minute response cache for identical queries (AI_COST_GUARDRAILS Requirement)
+_CHAT_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=AI_CACHE_TTL_SECONDS)
+
+
+class _InflightChat:
+    """Single-flight coalescing holder for concurrent misses on the same chat cache key."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.event = asyncio.Event()
+        self.response: Optional[ChatResponse] = None
+        self.error: Optional[BaseException] = None
+
+
+_CHAT_INFLIGHT: Dict[str, _InflightChat] = {}
 
 
 @app.post(
@@ -934,7 +955,7 @@ async def chat_endpoint(
     - Rate limited to 10 requests/minute per IP across all uvicorn workers.
     - Rejects empty/whitespace or oversized message (>2000 chars) with HTTP 413.
     - Global daily AI budget limit (HTTP 503 when exhausted).
-    - 5-minute request caching for identical queries.
+    - 5-minute request caching for identical queries with single-flight coalescing.
     - Server-side execution timeout with sanitized errors.
     """
     # 1. Content-Type Robustness (CONTENT_TYPE_ROBUSTNESS Requirement)
@@ -977,6 +998,35 @@ async def chat_endpoint(
             detail=f"Daily AI reasoning budget reached ({AI_DAILY_BUDGET} queries/day). System remains available for deterministic safety and harbour queries. Resets at 00:00 UTC.",
         )
 
+    # 5. Single-flight coalescing on _CHAT_CACHE misses
+    loop = asyncio.get_running_loop()
+    inflight = _CHAT_INFLIGHT.get(cache_key)
+    if inflight is not None and inflight.loop is loop and not inflight.event.is_set():
+        logger.info("Coalescing concurrent chat request onto in-flight key %s", cache_key[:8])
+        try:
+            await asyncio.wait_for(inflight.event.wait(), timeout=AI_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="The marine reasoning engine timed out while analyzing ocean telemetry. Please try again.",
+            )
+        if inflight.response is not None:
+            return inflight.response
+        if isinstance(inflight.error, HTTPException):
+            raise inflight.error
+        if isinstance(inflight.error, asyncio.TimeoutError):
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="The marine reasoning engine timed out while analyzing ocean telemetry. Please try again.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to process reasoning query at this time. Please try again later.",
+        )
+
+    holder = _InflightChat(loop)
+    _CHAT_INFLIGHT[cache_key] = holder
+
     try:
         # Enforce server-side timeout to avoid hanging AI calls (CHAT_INPUT_VALIDATION)
         response = await asyncio.wait_for(
@@ -985,22 +1035,32 @@ async def chat_endpoint(
         )
         # Record successful AI query in budget & cache
         limiter._storage.incr(budget_key, expiry=86400 * 2)
-        _CHAT_CACHE[cache_key] = (now, response)
+        _CHAT_CACHE[cache_key] = (time.time(), response)
+        holder.response = response
         return response
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        holder.error = exc
         logger.error("Chat orchestrator timed out after %s seconds", AI_TIMEOUT_SECONDS)
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             detail="The marine reasoning engine timed out while analyzing ocean telemetry. Please try again.",
         )
-    except HTTPException:
+    except HTTPException as exc:
+        holder.error = exc
         raise
     except Exception as e:
+        holder.error = e
         logger.exception("Error executing multi-agent orchestrator: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to process reasoning query at this time. Please try again later.",
         )
+    finally:
+        if holder.response is None and holder.error is None:
+            holder.error = RuntimeError("In-flight chat request aborted")
+        if _CHAT_INFLIGHT.get(cache_key) is holder:
+            _CHAT_INFLIGHT.pop(cache_key, None)
+        holder.event.set()
 
 
 # ==============================================================================

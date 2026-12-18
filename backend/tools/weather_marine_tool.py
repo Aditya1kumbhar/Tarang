@@ -26,6 +26,8 @@ from backend.schemas.models import (
     WeatherHazardReport,
 )
 
+from backend.tools.cache_utils import BoundedTTLCache
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,9 +57,15 @@ def get_fallback_marine_and_weather(lat: float, lon: float) -> Dict[str, Any]:
     }
 
 
-# Fast In-Memory Marine & Weather Cache (90s TTL to eliminate redundant external roundtrips)
-_WEATHER_CACHE: Dict[Tuple[float, float, str], Tuple[float, Dict[str, Any]]] = {}
+# Bounded In-Memory Marine & Weather Cache (maxsize=64, 90s TTL to eliminate redundant external roundtrips)
 _WEATHER_CACHE_TTL = 90.0
+_HOURLY_48H_CACHE_TTL = 1800.0
+_HOURLY_48H_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=_HOURLY_48H_CACHE_TTL)
+_WEATHER_CACHE: BoundedTTLCache = BoundedTTLCache(
+    maxsize=64,
+    ttl_seconds=_WEATHER_CACHE_TTL,
+    on_clear=_HOURLY_48H_CACHE.clear,
+)
 
 # Cooldown after Open-Meteo Forecast HTTP 429 to avoid hammering rate-limited endpoint
 _FORECAST_COOLDOWN_UNTIL: float = 0.0
@@ -105,6 +113,151 @@ def _extract_valid_hourly(resp_or_exc: Any, *, is_forecast: bool = False) -> Tup
         return None, exc
 
 
+def get_cached_hourly_48h(lat: float, lon: float) -> Optional[Dict[str, Any]]:
+    """Return cached 48h Open-Meteo Marine + Forecast hourly payload if fresh."""
+    entry = _HOURLY_48H_CACHE.get((round(lat, 3), round(lon, 3)))
+    if isinstance(entry, tuple) and len(entry) == 2:
+        return entry[1]
+    return entry if isinstance(entry, dict) else None
+
+
+def evaluate_cached_hourly_forecast(
+    hourly_bundle: Optional[Dict[str, Any]],
+    lat: float,
+    lon: float,
+    target_dt: datetime,
+    forecast_err: Optional[Exception] = None,
+    require_coverage: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """
+    Evaluate a stored 48h Open-Meteo Marine + Forecast response for `target_dt`
+    offline in <1ms without making external HTTP calls.
+    Returns None if `hourly_bundle` is missing/empty, or when `require_coverage=True`
+    and the stored time array does not cover `target_dt`.
+    """
+    if not isinstance(hourly_bundle, dict):
+        return None
+    marine_data = hourly_bundle.get("marine")
+    forecast_data = hourly_bundle.get("forecast")
+    if marine_data is None and forecast_data is None:
+        return None
+
+    if target_dt.tzinfo is None:
+        target_dt = target_dt.replace(tzinfo=timezone.utc)
+
+    m_hourly = marine_data.get("hourly", {}) if marine_data else {}
+    f_hourly = forecast_data.get("hourly", {}) if forecast_data else {}
+
+    times = m_hourly.get("time") or f_hourly.get("time") or []
+    if require_coverage and not times:
+        return None
+
+    selected_idx = 0
+    best_diff = float("inf")
+    max_dt: Optional[datetime] = None
+    for idx, t_str in enumerate(times):
+        try:
+            t_dt = datetime.fromisoformat(t_str)
+            if t_dt.tzinfo is None:
+                t_dt = t_dt.replace(tzinfo=timezone.utc)
+            if max_dt is None or t_dt > max_dt:
+                max_dt = t_dt
+            diff = abs((t_dt - target_dt).total_seconds())
+            if diff < best_diff:
+                best_diff = diff
+                selected_idx = idx
+        except Exception:
+            continue
+
+    if require_coverage and max_dt is not None and (target_dt - max_dt).total_seconds() > 7200.0:
+        return None
+
+    def _extract(arr: Optional[list], default_val: Any) -> Any:
+        if not arr:
+            return default_val
+        if selected_idx < len(arr) and arr[selected_idx] is not None:
+            return arr[selected_idx]
+        if len(arr) > 0 and arr[0] is not None:
+            return arr[0]
+        return default_val
+
+    fb = get_fallback_marine_and_weather(lat, lon) if (marine_data is None or forecast_data is None) else None
+
+    if marine_data is not None:
+        wave_height = _extract(m_hourly.get("wave_height"), 1.1)
+        wave_dir = _extract(m_hourly.get("wave_direction"), 190.0)
+        wave_period = _extract(m_hourly.get("wave_period"), 6.5)
+        swell_height = _extract(m_hourly.get("swell_wave_height"), 0.8)
+        swell_period = _extract(m_hourly.get("swell_wave_period"), 7.5)
+        current_vel = _extract(m_hourly.get("ocean_current_velocity"), 0.3)
+    else:
+        assert fb is not None
+        wave_height = fb["wave_height_m"]
+        wave_dir = fb["wave_direction_deg"]
+        wave_period = fb["wave_period_s"]
+        swell_height = fb["swell_wave_height_m"]
+        swell_period = fb["swell_wave_period_s"]
+        current_vel = fb["ocean_current_velocity_ms"]
+
+    if forecast_data is not None:
+        temp_2m = _extract(f_hourly.get("temperature_2m"), 28.5)
+        wind_speed = _extract(f_hourly.get("wind_speed_10m"), 18.0)
+        wind_gusts = _extract(f_hourly.get("wind_gusts_10m"), 24.0)
+        cape = _extract(f_hourly.get("cape"), 300.0)
+        weather_code = _extract(f_hourly.get("weather_code"), 1)
+    else:
+        assert fb is not None
+        if forecast_err is not None:
+            logger.warning(
+                "Open-Meteo Forecast unavailable (%s); retaining live Marine telemetry with Forecast climatology fallback.",
+                forecast_err,
+            )
+        temp_2m = fb["temperature_2m_c"]
+        wind_speed = fb["wind_speed_kmh"]
+        wind_gusts = fb["wind_gusts_kmh"]
+        cape = fb["cape_j_kg"]
+        weather_code = fb["weather_code"]
+
+    selected_time_str = times[selected_idx] if selected_idx < len(times) else target_dt.isoformat()
+
+    marine_is_live = marine_data is not None
+    forecast_is_live = forecast_data is not None
+    if marine_is_live and forecast_is_live:
+        data_mode = "LIVE"
+        source_label = "Live Open-Meteo Marine & Forecast API"
+        confidence = 0.95
+    elif marine_is_live:
+        data_mode = "PARTIAL_LIVE"
+        source_label = "Partial Live: Open-Meteo Marine (Live) + Forecast Climatological Fallback"
+        confidence = 0.88
+    else:
+        data_mode = "PARTIAL_LIVE"
+        source_label = "Partial Live: Marine Climatological Fallback + Open-Meteo Forecast (Live)"
+        confidence = 0.88
+
+    return {
+        "wave_height_m": float(wave_height),
+        "wave_direction_deg": float(wave_dir),
+        "wave_period_s": float(wave_period),
+        "swell_wave_height_m": float(swell_height),
+        "swell_wave_period_s": float(swell_period),
+        "ocean_current_velocity_ms": float(current_vel),
+        "wind_speed_kmh": float(wind_speed),
+        "wind_gusts_kmh": float(wind_gusts),
+        "cape_j_kg": float(cape),
+        "temperature_2m_c": float(temp_2m),
+        "weather_code": int(weather_code),
+        "timestamp_utc": selected_time_str,
+        "selected_hour_index": selected_idx,
+        "source": source_label,
+        "data_mode": data_mode,
+        "marine_is_live": marine_is_live,
+        "forecast_is_fallback": not forecast_is_live,
+        "is_fallback": False,
+        "confidence_score": confidence,
+    }
+
+
 async def fetch_live_marine_and_weather(
     lat: float,
     lon: float,
@@ -126,12 +279,20 @@ async def fetch_live_marine_and_weather(
         target_dt = target_dt.replace(tzinfo=timezone.utc)
 
     target_hour_str = target_dt.strftime("%Y-%m-%d-%H")
-    cache_key = (round(lat, 3), round(lon, 3), target_hour_str)
+    coord_key = (round(lat, 3), round(lon, 3))
+    cache_key = (coord_key[0], coord_key[1], target_hour_str)
     now = time.time()
-    if cache_key in _WEATHER_CACHE:
-        cached_time, cached_val = _WEATHER_CACHE[cache_key]
-        if now - cached_time < _WEATHER_CACHE_TTL:
-            return dict(cached_val)
+    cached = _WEATHER_CACHE.get(cache_key)
+    if cached is not None and (now - cached[0]) < _WEATHER_CACHE_TTL:
+        return dict(cached[1])
+
+    # Reuse cached 48h Open-Meteo hourly bundle when available (e.g. tomorrow queries)
+    cached_48h = get_cached_hourly_48h(lat, lon)
+    if cached_48h is not None:
+        offline_metrics = evaluate_cached_hourly_forecast(cached_48h, lat, lon, target_dt)
+        if offline_metrics is not None:
+            _WEATHER_CACHE[cache_key] = (now, dict(offline_metrics))
+            return offline_metrics
 
     marine_params = {
         "latitude": lat,
@@ -180,109 +341,20 @@ async def fetch_live_marine_and_weather(
     if marine_data is None and forecast_data is None:
         raise marine_err or forecast_err or RuntimeError("Both Open-Meteo Marine and Forecast requests failed")
 
-    m_hourly = marine_data.get("hourly", {}) if marine_data else {}
-    f_hourly = forecast_data.get("hourly", {}) if forecast_data else {}
+    hourly_bundle = {"marine": marine_data, "forecast": forecast_data}
+    _HOURLY_48H_CACHE[coord_key] = (now, hourly_bundle)
 
-    # Time series alignment: locate index closest to target_dt
-    times = m_hourly.get("time") or f_hourly.get("time") or []
-    selected_idx = 0
-    if times:
-        best_diff = float("inf")
-        for idx, t_str in enumerate(times):
-            try:
-                t_dt = datetime.fromisoformat(t_str)
-                if t_dt.tzinfo is None:
-                    t_dt = t_dt.replace(tzinfo=timezone.utc)
-                diff = abs((t_dt - target_dt).total_seconds())
-                if diff < best_diff:
-                    best_diff = diff
-                    selected_idx = idx
-            except Exception:
-                continue
-
-    def _extract(arr: Optional[list], default_val: Any) -> Any:
-        if not arr:
-            return default_val
-        if selected_idx < len(arr) and arr[selected_idx] is not None:
-            return arr[selected_idx]
-        if len(arr) > 0 and arr[0] is not None:
-            return arr[0]
-        return default_val
-
-    fb = get_fallback_marine_and_weather(lat, lon) if (marine_data is None or forecast_data is None) else None
-
-    if marine_data is not None:
-        wave_height = _extract(m_hourly.get("wave_height"), 1.1)
-        wave_dir = _extract(m_hourly.get("wave_direction"), 190.0)
-        wave_period = _extract(m_hourly.get("wave_period"), 6.5)
-        swell_height = _extract(m_hourly.get("swell_wave_height"), 0.8)
-        swell_period = _extract(m_hourly.get("swell_wave_period"), 7.5)
-        current_vel = _extract(m_hourly.get("ocean_current_velocity"), 0.3)
-    else:
-        assert fb is not None
-        wave_height = fb["wave_height_m"]
-        wave_dir = fb["wave_direction_deg"]
-        wave_period = fb["wave_period_s"]
-        swell_height = fb["swell_wave_height_m"]
-        swell_period = fb["swell_wave_period_s"]
-        current_vel = fb["ocean_current_velocity_ms"]
-
-    if forecast_data is not None:
-        temp_2m = _extract(f_hourly.get("temperature_2m"), 28.5)
-        wind_speed = _extract(f_hourly.get("wind_speed_10m"), 18.0)
-        wind_gusts = _extract(f_hourly.get("wind_gusts_10m"), 24.0)
-        cape = _extract(f_hourly.get("cape"), 300.0)
-        weather_code = _extract(f_hourly.get("weather_code"), 1)
-    else:
-        assert fb is not None
-        logger.warning(
-            "Open-Meteo Forecast unavailable (%s); retaining live Marine telemetry with Forecast climatology fallback.",
-            forecast_err,
-        )
-        temp_2m = fb["temperature_2m_c"]
-        wind_speed = fb["wind_speed_kmh"]
-        wind_gusts = fb["wind_gusts_kmh"]
-        cape = fb["cape_j_kg"]
-        weather_code = fb["weather_code"]
-
-    selected_time_str = (
-        times[selected_idx]
-        if times and selected_idx < len(times)
-        else target_dt.isoformat()
+    res_dict = evaluate_cached_hourly_forecast(
+        hourly_bundle,
+        lat,
+        lon,
+        target_dt,
+        forecast_err=forecast_err,
+        require_coverage=False,
     )
+    if res_dict is None:
+        raise RuntimeError("Missing time series in Open-Meteo hourly response")
 
-    marine_is_live = marine_data is not None
-    forecast_is_live = forecast_data is not None
-    if marine_is_live and forecast_is_live:
-        data_mode = "LIVE"
-        source_label = "Live Open-Meteo Marine & Forecast API"
-    elif marine_is_live:
-        data_mode = "PARTIAL_LIVE"
-        source_label = "Partial Live: Open-Meteo Marine (Live) + Forecast Climatological Fallback"
-    else:
-        data_mode = "PARTIAL_LIVE"
-        source_label = "Partial Live: Marine Climatological Fallback + Open-Meteo Forecast (Live)"
-
-    res_dict = {
-        "wave_height_m": float(wave_height),
-        "wave_direction_deg": float(wave_dir),
-        "wave_period_s": float(wave_period),
-        "swell_wave_height_m": float(swell_height),
-        "swell_wave_period_s": float(swell_period),
-        "ocean_current_velocity_ms": float(current_vel),
-        "wind_speed_kmh": float(wind_speed),
-        "wind_gusts_kmh": float(wind_gusts),
-        "cape_j_kg": float(cape),
-        "temperature_2m_c": float(temp_2m),
-        "weather_code": int(weather_code),
-        "timestamp_utc": selected_time_str,
-        "selected_hour_index": selected_idx,
-        "source": source_label,
-        "data_mode": data_mode,
-        "marine_is_live": marine_is_live,
-        "forecast_is_fallback": not forecast_is_live,
-        "is_fallback": False,
-    }
     _WEATHER_CACHE[cache_key] = (now, dict(res_dict))
     return res_dict
 
@@ -449,7 +521,7 @@ async def get_weather_marine_report(
         source = metrics.get("source", "Simulated Maritime Test Rig")
         is_fallback = metrics.get("is_fallback", False)
         data_mode = metrics.get("data_mode", "FALLBACK_SNAPSHOT" if is_fallback else "LIVE")
-        confidence = 1.0
+        confidence = float(metrics.get("confidence_score", 1.0))
     else:
         try:
             metrics = await fetch_live_marine_and_weather(lat, lon, target_dt=target_dt, client=client)

@@ -179,8 +179,8 @@ export default function ChatPanel({
   const [speakingMessageIndex, setSpeakingMessageIndex] = useState(null);
   const [expandedEvidence, setExpandedEvidence] = useState({});
 
-  const weatherMode = provenanceInfo?.weather_data_mode || (liveWeather?.is_fallback ? 'FALLBACK_SNAPSHOT' : 'LIVE');
-  const pfzMode = provenanceInfo?.pfz_data_mode || 'LIVE_SATELLITE';
+  const weatherMode = provenanceInfo?.weather_data_mode || (liveWeather && liveWeather.is_fallback === false ? 'LIVE' : 'FALLBACK_SNAPSHOT');
+  const pfzMode = provenanceInfo?.pfz_data_mode || 'FALLBACK_SNAPSHOT';
   const satTimestamp = provenanceInfo?.satellite_timestamp;
   const isBothLive = weatherMode === 'LIVE' && pfzMode === 'LIVE_SATELLITE';
   const satDate = satTimestamp
@@ -646,8 +646,21 @@ export default function ChatPanel({
                 <div className={`flex items-center justify-between border-b pb-2.5 ${
                   isChartTheme ? 'border-black/[0.06]' : 'border-white/[0.08]'
                 }`}>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center flex-wrap gap-2">
                     <span className="font-semibold text-xs tracking-[-0.02em] xdr-gradient-text">ORCA Synthesizer</span>
+                    {msg.synthesis_mode && (
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                          msg.synthesis_mode === 'nugen' || msg.synthesis_mode === 'gemini'
+                            ? 'bg-[#2997FF]/10 text-[#0071e3] dark:text-[#2997FF] border-[#2997FF]/25'
+                            : 'bg-[#FF9F0A]/10 text-[#B25E00] dark:text-[#FF9F0A] border-[#FF9F0A]/25'
+                        }`}
+                      >
+                        {msg.synthesis_mode === 'nugen' || msg.synthesis_mode === 'gemini'
+                          ? 'AI Synthesized'
+                          : 'Deterministic Template'}
+                      </span>
+                    )}
                     {msg.safety_status && (
                       <span
                         className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-[0.06em] flex items-center gap-1 ${

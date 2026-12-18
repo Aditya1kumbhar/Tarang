@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from backend.tools.cache_utils import BoundedTTLCache
+
 logger = logging.getLogger(__name__)
 
 # NOAA CoastWatch ERDDAP Griddap Verified Endpoints (Keyless / Public Domain)
@@ -28,10 +30,16 @@ NOAA_VIIRS_CHLA_FALLBACK_URL = (
     "https://coastwatch.pfeg.noaa.gov/erddap/griddap/nesdisVHNnoaaSNPPnoaa20NRTchlaGapfilledDaily.json"
 )
 
-# In-Memory Cache (TTL: 6 Hours for Daily Products)
-_SST_CACHE: Dict[Tuple[float, float, float, float], Tuple[float, Any]] = {}
-_CHL_CACHE: Dict[Tuple[float, float, float, float], Tuple[float, Any]] = {}
-_CACHE_TTL_SECONDS = 6 * 3600  # 6 hours
+# Bounded In-Memory Cache (short TTL; cleared once PFZReport is built)
+_CACHE_TTL_SECONDS = 300  # 5 minutes
+_SST_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4, ttl_seconds=_CACHE_TTL_SECONDS)
+_CHL_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4, ttl_seconds=_CACHE_TTL_SECONDS)
+
+
+def clear_raw_grid_caches() -> None:
+    """Release raw ERDDAP SST/Chl-a grid lists from memory after PFZReport assembly."""
+    _SST_CACHE.clear()
+    _CHL_CACHE.clear()
 
 
 class SatelliteGridResult(list):

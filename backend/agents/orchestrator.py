@@ -58,6 +58,7 @@ from backend.tools.ocean_pfz_tool import (
 )
 from backend.tools.productivity_tool import diagnose_productivity_decline
 from backend.tools.weather_marine_tool import (
+    evaluate_cached_hourly_forecast,
     get_fallback_marine_and_weather,
     get_weather_marine_report,
 )
@@ -90,6 +91,10 @@ CARDINAL_TO_DEG: Dict[str, float] = {
     "S": 180.0, "SSW": 202.5, "SW": 225.0, "WSW": 247.5,
     "W": 270.0, "WNW": 292.5, "NW": 315.0, "NNW": 337.5,
 }
+_CARDINAL_PATTERNS: List[Tuple[re.Pattern, float]] = [
+    (re.compile(rf"\b{re.escape(card.lower())}\b"), deg)
+    for card, deg in sorted(CARDINAL_TO_DEG.items(), key=lambda kv: len(kv[0]), reverse=True)
+]
 
 # Multilingual Harbour Keywords
 HARBOUR_KEYWORDS = {
@@ -344,13 +349,12 @@ def plan_execution(request: ChatRequest, state: OrchestratorState) -> None:
         try:
             dist_nm = float(nm_match.group(1))
             state.target_distance_nm = dist_nm
-            # Check cardinal
-            for card, deg in CARDINAL_TO_DEG.items():
-                if card.lower() in lower_query or card.replace("-", "").lower() in lower_query.replace("-", ""):
+            # Check cardinal bearing with word boundaries (longest keys first so "nautical" never matches "N")
+            for pattern, deg in _CARDINAL_PATTERNS:
+                if pattern.search(lower_query):
                     state.target_bearing_deg = deg
                     break
-            # ESE fallback if "east-southeast" or similar in text
-            if "east-southeast" in lower_query or "ese" in lower_query:
+            if re.search(r"\beast[-\s]?southeast\b", lower_query):
                 state.target_bearing_deg = 112.5
 
             if state.target_bearing_deg is not None:
@@ -460,15 +464,37 @@ async def run_weather_hazard_agent(state: OrchestratorState) -> None:
                 target_dt=state.target_dt,
             )
         elif state.target_dt is not None:
-            # Future target hour (e.g. tomorrow morning)
-            report = await get_weather_marine_report(
-                lat=state.harbour.lat,
-                lon=state.harbour.lon,
-                harbour_id=state.harbour.id,
-                harbour_name=state.harbour.name,
-                vessel_type=state.vessel_type,
-                target_dt=state.target_dt,
+            # Future target hour (e.g. tomorrow morning): reuse cached 48h Open-Meteo response offline when available
+            cached_entry = marine_cache.get_entry(state.harbour.id)
+            offline_metrics = (
+                evaluate_cached_hourly_forecast(
+                    cached_entry.hourly_forecast_48h,
+                    state.harbour.lat,
+                    state.harbour.lon,
+                    state.target_dt,
+                )
+                if cached_entry is not None and cached_entry.hourly_forecast_48h is not None
+                else None
             )
+            if offline_metrics is not None:
+                report = await get_weather_marine_report(
+                    lat=state.harbour.lat,
+                    lon=state.harbour.lon,
+                    harbour_id=state.harbour.id,
+                    harbour_name=state.harbour.name,
+                    vessel_type=state.vessel_type,
+                    mock_metrics=offline_metrics,
+                    target_dt=state.target_dt,
+                )
+            else:
+                report = await get_weather_marine_report(
+                    lat=state.harbour.lat,
+                    lon=state.harbour.lon,
+                    harbour_id=state.harbour.id,
+                    harbour_name=state.harbour.name,
+                    vessel_type=state.vessel_type,
+                    target_dt=state.target_dt,
+                )
         else:
             # Cache-first lookup matching dashboard-summary path for current harbour weather
             entry = await marine_cache.get_or_refresh_harbour(state.harbour, max_refresh_timeout=12.0)
@@ -647,10 +673,44 @@ async def run_productivity_diagnostic_agent(state: OrchestratorState) -> None:
     t_start = time.perf_counter()
     loop = asyncio.get_running_loop()
 
-    # Regional physical anomaly values (Mangaluru or local coastal waters)
-    sst_anomaly = 2.1  # Significant marine heatwave anomaly
-    chla_current = 0.12  # Surface chlorophyll collapse due to pycnocline barrier
+    cached_entry = marine_cache.get_entry(state.harbour.id)
+    pfz_report = state.pfz_report or (cached_entry.pfz_report if cached_entry else None)
+    weather_report = state.weather_report or (
+        cached_entry.weather_by_vessel.get(state.vessel_type.value) if cached_entry else None
+    )
+
     chla_historical = 1.65
+    recent_gusts = float(weather_report.wind_gusts_kmh) if weather_report else 20.0
+    recent_wave = float(weather_report.wave_height_m) if weather_report else 1.0
+
+    has_live_satellite = (
+        pfz_report is not None
+        and getattr(pfz_report, "data_mode", "") == "LIVE_SATELLITE"
+        and pfz_report.top_recommendation is not None
+    )
+
+    if has_live_satellite:
+        top_pfz = pfz_report.top_recommendation
+        sst_anomaly = round(float(top_pfz.sst_c) - 28.0, 2)
+        chla_current = float(top_pfz.chla_mg_m3)
+        diag_data_mode = "LIVE_SATELLITE"
+        if cached_entry is not None and cached_entry.pfz_computed_at is not None:
+            freshness_age = round(
+                max(0.0, (datetime.now(timezone.utc) - cached_entry.pfz_computed_at).total_seconds() / 60.0),
+                1,
+            )
+        else:
+            freshness_age = 0.0
+        diag_source = "Cached NOAA CRW SST & VIIRS Chl-a Trophic Diagnostic"
+        diag_conf = 0.88
+    else:
+        # Simulated offline diagnostic baseline when live NOAA ERDDAP grid is unavailable
+        sst_anomaly = 2.1
+        chla_current = 0.12
+        diag_data_mode = "FALLBACK_SNAPSHOT"
+        freshness_age = 120.0
+        diag_source = "Simulated Diagnostic Baseline (Offline Climatological Anomaly Model)"
+        diag_conf = 0.72
 
     diagnosis = await loop.run_in_executor(
         None,
@@ -661,7 +721,14 @@ async def run_productivity_diagnostic_agent(state: OrchestratorState) -> None:
         sst_anomaly,
         chla_current,
         chla_historical,
+        recent_gusts,
+        recent_wave,
     )
+    diagnosis.provenance.source_dataset = diag_source
+    diagnosis.provenance.confidence_score = diag_conf
+    diagnosis.provenance.metrics["data_mode"] = diag_data_mode
+    diagnosis.provenance.metrics["freshness_age_minutes"] = freshness_age
+
     state.productivity_diagnosis = diagnosis
     state.provenance_list.append(diagnosis.provenance)
 
@@ -672,8 +739,12 @@ async def run_productivity_diagnostic_agent(state: OrchestratorState) -> None:
             task_description="Causal diagnosis of pelagic catch collapse using SST anomaly and trophic balance",
             latency_ms=round(t_latency, 2),
             status="COMPLETED",
-            input_payload={"harbour": state.harbour.name, "sst_anomaly": sst_anomaly},
-            output_summary=f"Mechanism: {diagnosis.primary_mechanism} (Severity: {diagnosis.severity_level})",
+            input_payload={
+                "harbour": state.harbour.name,
+                "sst_anomaly": sst_anomaly,
+                "data_mode": diag_data_mode,
+            },
+            output_summary=f"Mechanism: {diagnosis.primary_mechanism} (Severity: {diagnosis.severity_level}, Mode: {diag_data_mode})",
             confidence_score=diagnosis.provenance.confidence_score,
             citations=[diagnosis.provenance.source_dataset],
         )
@@ -879,18 +950,41 @@ def enforce_safety_circuit_breaker(state: OrchestratorState) -> None:
         )
 
     if state.productivity_diagnosis:
+        diag_metrics = (
+            state.productivity_diagnosis.provenance.metrics
+            if state.productivity_diagnosis.provenance
+            and isinstance(state.productivity_diagnosis.provenance.metrics, dict)
+            else {}
+        )
+        diag_mode = diag_metrics.get("data_mode", "FALLBACK_SNAPSHOT")
+        if diag_mode == "LIVE":
+            diag_mode = "LIVE_SATELLITE"
+        diag_age = float(diag_metrics.get("freshness_age_minutes", 120.0))
+        is_diag_live = diag_mode == "LIVE_SATELLITE"
         state.evidence_ledger.append(
             EvidenceLedgerEntry(
                 parameter_name="Ecosystem Productivity & SST Anomaly",
-                source_sensor="AVHRR / OISST Multi-Year Climatology + MODIS-Aqua Chl-a",
-                platform_mission="ISRO / NOAA Long-Term Coastal Monitoring",
-                timestamp_utc=datetime.now(timezone.utc).isoformat(),
-                spatial_resolution="4.0 km historical anomaly grid",
-                confidence_tier="Higher",
-                data_mode="LIVE",
-                freshness_age_minutes=0.0,
+                source_sensor=(
+                    "Cached NOAA CRW SST + VIIRS Chl-a Trophic Diagnostic"
+                    if is_diag_live
+                    else "Simulated Diagnostic Baseline (Offline Climatological Anomaly Model)"
+                ),
+                platform_mission=(
+                    "NOAA CoastWatch ERDDAP Cached Snapshot"
+                    if is_diag_live
+                    else "ORCA Offline Trophic Diagnostic Baseline"
+                ),
+                timestamp_utc=state.productivity_diagnosis.provenance.timestamp_utc,
+                spatial_resolution="5.0 km / 9.0 km coastal sector" if is_diag_live else "Regional climatological baseline",
+                confidence_tier="Higher" if is_diag_live else "Medium (Simulated Diagnostic Baseline)",
+                data_mode=diag_mode,
+                freshness_age_minutes=diag_age,
                 station_id=f"DIAG-{(state.harbour.id if state.harbour else 'RAMESWARAM').upper()}",
-                anomaly_note="Multi-temporal stratification & eutrophication threshold diagnostic",
+                anomaly_note=(
+                    "Derived from cached harbour NOAA SST/Chl-a telemetry"
+                    if is_diag_live
+                    else "Simulated Diagnostic Baseline: live anomaly time series unavailable; never live telemetry"
+                ),
             )
         )
 
@@ -2219,19 +2313,29 @@ async def run_orchestrator(request: ChatRequest) -> ChatResponse:
         total_ms,
     )
 
-    weather_data_mode = "LIVE"
-    weather_timestamp = None
+    cached_entry = marine_cache.get_entry(state.harbour.id) if state.harbour else None
+
     if state.weather_report and state.weather_report.evidence_ledger_entry:
         weather_data_mode = state.weather_report.evidence_ledger_entry.data_mode
         weather_timestamp = state.weather_report.evidence_ledger_entry.timestamp_utc
+    elif cached_entry is not None:
+        weather_data_mode = cached_entry.weather_data_mode or "FALLBACK_SNAPSHOT"
+        weather_timestamp = cached_entry.weather_timestamp
+    else:
+        weather_data_mode = "FALLBACK_SNAPSHOT"
+        weather_timestamp = None
 
-    pfz_data_mode = "LIVE_SATELLITE"
     satellite_timestamp = None
     if state.pfz_report:
-        pfz_data_mode = getattr(state.pfz_report, "data_mode", "LIVE_SATELLITE")
+        pfz_data_mode = getattr(state.pfz_report, "data_mode", "FALLBACK_SNAPSHOT")
         satellite_timestamp = getattr(state.pfz_report, "satellite_timestamp", None)
         if not satellite_timestamp and state.pfz_report.top_recommendation and state.pfz_report.top_recommendation.evidence_ledger_entry:
             satellite_timestamp = state.pfz_report.top_recommendation.evidence_ledger_entry.timestamp_utc
+    elif cached_entry is not None:
+        pfz_data_mode = cached_entry.pfz_data_mode or "FALLBACK_SNAPSHOT"
+        satellite_timestamp = cached_entry.satellite_timestamp
+    else:
+        pfz_data_mode = "FALLBACK_SNAPSHOT"
 
     return ChatResponse(
         recommendation=state.recommendation,

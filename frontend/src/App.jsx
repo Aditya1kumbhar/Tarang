@@ -48,8 +48,8 @@ export default function App() {
   const fallbackRetryTimerRef = useRef(null);
   const fallbackRetryCountRef = useRef(0);
   const [provenanceInfo, setProvenanceInfo] = useState({
-    weather_data_mode: 'LIVE',
-    pfz_data_mode: 'LIVE_SATELLITE',
+    weather_data_mode: 'FALLBACK_SNAPSHOT',
+    pfz_data_mode: 'FALLBACK_SNAPSHOT',
     satellite_timestamp: null,
     weather_timestamp: null,
   });
@@ -234,8 +234,8 @@ export default function App() {
         setSafetyStatus(data.weather?.safety_status || 'GREEN');
         setSafetyOverrideBanner(data.safety_override_banner);
         setProvenanceInfo({
-          weather_data_mode: data.weather_data_mode || 'LIVE',
-          pfz_data_mode: data.pfz_data_mode || 'LIVE_SATELLITE',
+          weather_data_mode: data.weather_data_mode || 'FALLBACK_SNAPSHOT',
+          pfz_data_mode: data.pfz_data_mode || 'FALLBACK_SNAPSHOT',
           satellite_timestamp: data.satellite_timestamp || null,
           weather_timestamp: data.weather_timestamp || null,
         });
@@ -328,8 +328,8 @@ export default function App() {
       const data = await res.json();
 
       setProvenanceInfo({
-        weather_data_mode: data.weather_data_mode || 'LIVE',
-        pfz_data_mode: data.pfz_data_mode || 'LIVE_SATELLITE',
+        weather_data_mode: data.weather_data_mode || 'FALLBACK_SNAPSHOT',
+        pfz_data_mode: data.pfz_data_mode || 'FALLBACK_SNAPSHOT',
         satellite_timestamp: data.satellite_timestamp || null,
         weather_timestamp: data.weather_timestamp || null,
       });
@@ -346,6 +346,7 @@ export default function App() {
         pfz_data_mode: data.pfz_data_mode,
         satellite_timestamp: data.satellite_timestamp,
         evidence_ledger: data.evidence_ledger,
+        synthesis_mode: data.synthesis_mode || 'template_fallback',
       };
       setMessages((prev) => [...prev, agentMsg]);
 
@@ -625,23 +626,28 @@ export default function App() {
         theme={themeMode}
       />
 
-      {/* 3. Main Persona View */}
-      {personaMode === 'district' ? (
-        <div className="flex-1 overflow-hidden relative">
-          <DistrictAuthorityBoard
-            vesselType={vesselType}
-            theme={themeMode}
-            initialHarbours={harbours}
-            onSelectHarbour={(harbourId) => {
-              const h = harbours.find((item) => item.id === harbourId);
-              if (h) setSelectedHarbour(h);
-              setPersonaMode('fisher');
-              setMobileTab('map');
-            }}
-          />
-        </div>
-      ) : (
-        <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
+      {/* 3. Main Persona View (keep Fisher View & MarineMap mounted to avoid geofence/tile reloads) */}
+      <div className="flex-1 overflow-hidden relative flex flex-col">
+        {personaMode === 'district' && (
+          <div className="flex-1 overflow-hidden relative">
+            <DistrictAuthorityBoard
+              vesselType={vesselType}
+              theme={themeMode}
+              initialHarbours={harbours}
+              onSelectHarbour={(harbourId) => {
+                const h = harbours.find((item) => item.id === harbourId);
+                if (h) setSelectedHarbour(h);
+                setPersonaMode('fisher');
+                setMobileTab('map');
+              }}
+            />
+          </div>
+        )}
+        <div
+          className={`flex-1 flex-col md:flex-row overflow-hidden relative ${
+            personaMode === 'district' ? 'hidden' : 'flex'
+          }`}
+        >
           {/* Left Side: Marine GIS Interactive Map */}
           <div className={`w-full md:w-[58%] h-full relative shrink-0 ${
             mobileTab === 'map' ? 'block' : 'hidden md:block'
@@ -679,7 +685,7 @@ export default function App() {
             />
           </div>
         </div>
-      )}
+      </div>
 
       {/* 4. Mobile Bottom Tab Navigation Bar (Safe Area Aligned for Home Indicators) */}
       <nav
