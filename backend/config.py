@@ -91,6 +91,7 @@ FALLBACK_GRID_FILE = DATA_DIR / "fallback" / "indian_ocean_grid.json"
 # API Keys & LLM settings
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.6-flash"
+GEMINI_HEDGE_MODEL = os.getenv("GEMINI_HEDGE_MODEL", "").strip() or "gemini-3.5-flash-lite"
 NUGEN_API_KEY = os.getenv("NUGEN_API_KEY", "").strip()
 NUGEN_MODEL_ID = (
     os.getenv("NUGEN_MODEL_ID", "").strip()
@@ -104,6 +105,7 @@ NUGEN_SYNTHESIS_BUDGET_SECONDS = float(os.getenv("NUGEN_SYNTHESIS_BUDGET_SECONDS
 DEFAULT_HARBOUR_ID = "rameswaram"
 AI_TIMEOUT_SECONDS = float(os.getenv("AI_TIMEOUT_SECONDS", "45.0"))
 GEMINI_SYNTHESIS_BUDGET_SECONDS = float(os.getenv("GEMINI_SYNTHESIS_BUDGET_SECONDS", "8.0"))
+SYNTHESIS_HEDGE_DELAY_SECONDS = float(os.getenv("SYNTHESIS_HEDGE_DELAY_SECONDS", "1.5"))
 DASHBOARD_TIMEOUT_SECONDS = float(os.getenv("DASHBOARD_TIMEOUT_SECONDS", "25.0"))
 AI_DAILY_BUDGET = int(os.getenv("AI_DAILY_BUDGET", "500"))
 AI_CACHE_TTL_SECONDS = int(os.getenv("AI_CACHE_TTL_SECONDS", "300"))

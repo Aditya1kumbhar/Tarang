@@ -6,7 +6,7 @@
 ![ORCA Tarang demo](demo.gif)
 
 - **Team:** RISE-A2S1, PCCOE International Grand Challenge 2026, theme AI for Climate Change (SDG 13). The explanatory AI writer is an open model (Qwen 2.5 1.5B Instruct) domain-aligned on the Nugen platform using the team's own marine corpus.
-- **Organization:** Indian Space Research Organisation (ISRO), Department of Space
+- **Organization:** PCCOE International Grand Challenge 2026 (Indradhanu) — Team RISE-A2S1 (independent competition prototype; not affiliated with ISRO)
 - **Focus:** Marine Intelligence, Fisher Decision Support & Coastal Disaster Management
 - **Product Tagline:** Autonomous Marine Intelligence & Decision-Support Platform for Indian Fisheries, Coastal Authorities, and Disaster Management
 
@@ -149,8 +149,9 @@ Tarang/
 │       │   ├── AgentTraceDrawer.jsx # Multi-agent DAG timeline, latency meters, and Evidence Ledger viewer
 │       │   └── SafetyAlertBanner.jsx # High-visibility Red/Amber circuit breaker header
 ├── tests/
-│   ├── test_tools.py               # 28 unit tests for deterministic marine math, geofences, safety index & script detection
-│   └── test_api.py                 # End-to-end integration tests covering all 8 core queries, extended scenarios, auth & rate limiting
+│   ├── test_tools.py               # 33 unit tests for deterministic marine math, geofences, safety index & script detection
+│   ├── test_api.py                 # End-to-end integration tests covering all 8 core queries, extended scenarios, auth & rate limiting
+│   └── test_hedged_synthesis.py      # Hedged LLM synthesis, verdict guard, cooldown, and 14s hard cap tests
 ├── CODEMAP.md                      # Architecture registry and living component map
 ├── GEMINI.md                       # Master system instructions & non-negotiable invariants
 └── pytest.ini                      # Test runner configuration with auto-asyncio
@@ -192,11 +193,11 @@ Open `http://localhost:5173` in your browser.
 
 ## 7. Testing & Verification
 
-Run the comprehensive test suite verifying all 75 unit and integration tests:
+Run the comprehensive test suite verifying all 196 automated unit, integration, and synthesis tests:
 
 ```bash
 # Run all tests
-.venv/bin/pytest tests/test_tools.py tests/test_api.py -v
+.venv/bin/pytest -v
 ```
 
 Verify the frontend production bundle:

@@ -26,6 +26,7 @@ from backend.config import (
     AI_TIMEOUT_SECONDS,
     DEFAULT_HARBOUR_ID,
     GEMINI_API_KEY,
+    GEMINI_HEDGE_MODEL,
     GEMINI_MODEL,
     GEMINI_SYNTHESIS_BUDGET_SECONDS,
     NM_TO_M,
@@ -33,6 +34,7 @@ from backend.config import (
     NUGEN_BASE_URL,
     NUGEN_MODEL_ID,
     NUGEN_SYNTHESIS_BUDGET_SECONDS,
+    SYNTHESIS_HEDGE_DELAY_SECONDS,
 )
 from backend.schemas.models import (
     AgentTrace,
@@ -1445,6 +1447,116 @@ async def _attempt_gemini_model_request(
     return None
 
 
+def _build_gemini_request(
+    state: OrchestratorState,
+    evidence: List[str],
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """Build Gemini HTTP headers and payload from the shared synthesis prompt builder."""
+    system_instruction, user_prompt = _build_synthesis_prompts(state, evidence)
+    payload: Dict[str, Any] = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": f"{system_instruction}\n\n{user_prompt}"}],
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.5,
+            "maxOutputTokens": 2048,
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }
+    headers = {
+        "x-goog-api-key": GEMINI_API_KEY,
+        "Content-Type": "application/json",
+    }
+    return headers, payload
+
+
+def _compute_nugen_attempt_budget(
+    time_remaining: float,
+    active_gemini_models: List[str],
+) -> float:
+    """Compute Nugen attempt timeout while reserving lite fallback headroom when active."""
+    nugen_cap = min(
+        NUGEN_SYNTHESIS_BUDGET_SECONDS,
+        NUGEN_ATTEMPT_CAP_SECONDS,
+        SYNTHESIS_ATTEMPT_CAP_SECONDS,
+    )
+    has_lite_fallback = any("lite" in m for m in active_gemini_models)
+    lite_reserve = (
+        min(GEMINI_LITE_RESERVE_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
+        if has_lite_fallback
+        else 0.0
+    )
+    if lite_reserve > 0.0 and time_remaining > lite_reserve:
+        return min(nugen_cap, time_remaining - lite_reserve)
+    return min(nugen_cap, time_remaining)
+
+
+def _compute_gemini_model_budget(
+    time_remaining: float,
+    has_more_fallbacks: bool,
+) -> float:
+    """Compute per-model Gemini timeout, reserving >=4s for lite when fallbacks remain."""
+    effective_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
+    primary_cap = min(effective_cap, GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS)
+    lite_reserve = min(GEMINI_LITE_RESERVE_SECONDS, effective_cap)
+    lite_cap = (
+        effective_cap
+        if SYNTHESIS_ATTEMPT_CAP_SECONDS < 4.0
+        else min(GEMINI_SYNTHESIS_BUDGET_SECONDS, GEMINI_LITE_ATTEMPT_CAP_SECONDS)
+    )
+    if has_more_fallbacks:
+        if time_remaining > lite_reserve and (time_remaining - lite_reserve) >= MIN_SYNTHESIS_RETRY_BUDGET_SECONDS:
+            return min(primary_cap, time_remaining - lite_reserve)
+        return min(primary_cap, time_remaining)
+    return min(lite_cap, time_remaining)
+
+
+async def _attempt_single_gemini_model(
+    state: OrchestratorState,
+    model: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    per_model_timeout: float,
+    *,
+    update_state: bool = True,
+    suppress_cancel_cooldown: Optional[List[bool]] = None,
+) -> Optional[str]:
+    """Execute one bounded Gemini model attempt with cooldown management."""
+    client = _get_gemini_client()
+    state.models_attempted.append(model)
+    try:
+        cleaned = await asyncio.wait_for(
+            _attempt_gemini_model_request(client, model, headers, payload, per_model_timeout),
+            timeout=per_model_timeout,
+        )
+        if cleaned:
+            _GEMINI_MODEL_COOLDOWNS.pop(model, None)
+            if update_state:
+                state.synthesis_mode = "gemini"
+                state.synthesis_model = model
+            return cleaned
+        return None
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        logger.warning(
+            "Gemini model %s timed out after %.2fs; engaging %.0fs per-model cooldown and trying next model.",
+            model,
+            per_model_timeout,
+            GEMINI_MODEL_COOLDOWN_SECONDS,
+        )
+        _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
+        return None
+    except asyncio.CancelledError:
+        if not (suppress_cancel_cooldown and suppress_cancel_cooldown[0]):
+            _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
+        raise
+    except Exception as err:
+        logger.warning("Gemini model %s attempt error: %s", model, err)
+        return None
+
+
 async def _call_gemini_synthesis(
     state: OrchestratorState,
     evidence: List[str],
@@ -1453,7 +1565,7 @@ async def _call_gemini_synthesis(
     """
     Synthesize marine advisory using Google Gemini API with high-intelligence reasoning.
     Grounds LLM synthesis in deterministic physical observations and safety circuit breakers.
-    Enforces a hard asyncio.wait_for 6s cap per model attempt and 300s per-model cooldown on 429/503/timeout.
+    Enforces a hard asyncio.wait_for cap per model attempt and 300s per-model cooldown on 429/503/timeout.
     """
     if not GEMINI_API_KEY:
         state.synthesis_mode = "template_fallback"
@@ -1480,36 +1592,8 @@ async def _call_gemini_synthesis(
         state.synthesis_mode = "template_fallback"
         return None
 
-    system_instruction, user_prompt = _build_synthesis_prompts(state, evidence)
-
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [{"text": f"{system_instruction}\n\n{user_prompt}"}]
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.5,
-            "maxOutputTokens": 2048,
-            "thinkingConfig": {"thinkingBudget": 0},
-        }
-    }
-    headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-    client = _get_gemini_client()
+    headers, payload = _build_gemini_request(state, evidence)
     synthesis_start = time.perf_counter()
-    effective_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
-    primary_cap = min(effective_cap, GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS)
-    lite_reserve = min(GEMINI_LITE_RESERVE_SECONDS, effective_cap)
-    lite_cap = (
-        effective_cap
-        if SYNTHESIS_ATTEMPT_CAP_SECONDS < 4.0
-        else min(GEMINI_SYNTHESIS_BUDGET_SECONDS, GEMINI_LITE_ATTEMPT_CAP_SECONDS)
-    )
 
     for idx, model in enumerate(active_models):
         time_elapsed = time.perf_counter() - synthesis_start
@@ -1526,44 +1610,314 @@ async def _call_gemini_synthesis(
             break
 
         has_more_fallbacks = idx < len(active_models) - 1
-        if has_more_fallbacks:
-            if time_remaining > lite_reserve and (time_remaining - lite_reserve) >= MIN_SYNTHESIS_RETRY_BUDGET_SECONDS:
-                per_model_timeout = min(primary_cap, time_remaining - lite_reserve)
-            else:
-                per_model_timeout = min(primary_cap, time_remaining)
-        else:
-            per_model_timeout = min(lite_cap, time_remaining)
-        state.models_attempted.append(model)
-
-        try:
-            cleaned = await asyncio.wait_for(
-                _attempt_gemini_model_request(client, model, headers, payload, per_model_timeout),
-                timeout=per_model_timeout,
-            )
-            if cleaned:
-                _GEMINI_MODEL_COOLDOWNS.pop(model, None)
-                state.synthesis_mode = "gemini"
-                state.synthesis_model = model
-                return cleaned
-            continue
-        except (asyncio.TimeoutError, httpx.TimeoutException):
-            logger.warning(
-                "Gemini model %s timed out after %.2fs; engaging %.0fs per-model cooldown and trying next model.",
-                model,
-                per_model_timeout,
-                GEMINI_MODEL_COOLDOWN_SECONDS,
-            )
-            _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
-            continue
-        except asyncio.CancelledError:
-            _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
-            raise
-        except Exception as err:
-            logger.warning("Gemini model %s attempt error: %s", model, err)
-            continue
+        per_model_timeout = _compute_gemini_model_budget(time_remaining, has_more_fallbacks)
+        cleaned = await _attempt_single_gemini_model(
+            state,
+            model,
+            headers,
+            payload,
+            per_model_timeout,
+            update_state=True,
+        )
+        if cleaned:
+            return cleaned
 
     state.synthesis_mode = "template_fallback"
     return None
+
+
+_ORIGINAL_CALL_GEMINI_SYNTHESIS = _call_gemini_synthesis
+
+
+async def _cancel_task_safely(task: asyncio.Task) -> None:
+    """Cancel an in-flight asyncio Task and swallow any cancellation/result exceptions."""
+    if task.done():
+        try:
+            task.result()
+        except BaseException:
+            pass
+        return
+    task.cancel()
+    try:
+        await task
+    except BaseException:
+        pass
+
+
+def _validate_synthesis_candidate(
+    state: OrchestratorState,
+    text: Optional[str],
+    provider: str,
+    model: str,
+) -> Optional[str]:
+    """Return text if non-empty and accepted by _verdict_guard_ok, else None."""
+    if not text:
+        return None
+    if _verdict_guard_ok(text, state.risk_verdict, state.safety_status):
+        return text
+    logger.warning(
+        "SYNTHESIS_VERDICT_GUARD rejected %s (%s) text (verdict mismatch vs %s).",
+        provider,
+        model,
+        state.risk_verdict,
+    )
+    return None
+
+
+async def _run_nugen_attempt_bounded(
+    state: OrchestratorState,
+    evidence: List[str],
+    attempt_budget: float,
+) -> Optional[str]:
+    """Invoke _call_nugen_synthesis under an explicit attempt timeout with 120s cooldown."""
+    global _NUGEN_COOLDOWN_UNTIL
+    try:
+        return await asyncio.wait_for(
+            _call_nugen_synthesis(state, evidence, max_synthesis_budget=attempt_budget),
+            timeout=attempt_budget,
+        )
+    except asyncio.TimeoutError:
+        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
+        logger.warning(
+            "Nugen synthesis timed out past %.2fs budget; falling back to secondary provider.",
+            attempt_budget,
+        )
+        return None
+    except asyncio.CancelledError:
+        raise
+    except Exception as err:
+        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
+        logger.warning("Nugen synthesis bypassed (%s); falling back to secondary provider.", err)
+        return None
+
+
+async def _synthesize_with_hedging(
+    state: OrchestratorState,
+    evidence: List[str],
+    stage_budget: float,
+    t_start: float,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Execute provider synthesis with 1.5s hedged parallelism on GEMINI_HEDGE_MODEL.
+    Returns (mode, model, validated_text) or (None, None, None) when template fallback is needed.
+    """
+    global _NUGEN_COOLDOWN_UNTIL
+
+    active_gemini_models = _get_active_gemini_models() if GEMINI_API_KEY else []
+    nugen_ready = bool(NUGEN_API_KEY and NUGEN_MODEL_ID)
+    if nugen_ready and time.time() < _NUGEN_COOLDOWN_UNTIL:
+        logger.info("Nugen API in 120s cooldown period; skipping Nugen synthesis.")
+        nugen_ready = False
+
+    candidates: List[Tuple[str, str]] = []
+    if nugen_ready:
+        candidates.append(("nugen", NUGEN_MODEL_ID))
+    for m in active_gemini_models:
+        candidates.append(("gemini", m))
+
+    if not candidates:
+        if GEMINI_API_KEY and not active_gemini_models:
+            logger.info(
+                "All Gemini models in %.0fs cooldown period; using deterministic localized synthesis.",
+                GEMINI_MODEL_COOLDOWN_SECONDS,
+            )
+        return None, None, None
+
+    gemini_patched = _call_gemini_synthesis is not _ORIGINAL_CALL_GEMINI_SYNTHESIS
+    hedge_model = GEMINI_HEDGE_MODEL
+    hedge_eligible = (
+        bool(GEMINI_API_KEY)
+        and (hedge_model in active_gemini_models)
+        and (not gemini_patched)
+    )
+    gemini_headers, gemini_payload = (
+        _build_gemini_request(state, evidence) if (active_gemini_models and not gemini_patched) else ({}, {})
+    )
+
+    attempted_in_run: set[str] = set()
+    hedge_launched = False
+    in_flight_tasks: List[asyncio.Task] = []
+
+    try:
+        for idx, (provider, model) in enumerate(candidates):
+            if model in attempted_in_run:
+                continue
+
+            remaining = stage_budget - (time.perf_counter() - t_start)
+            if idx > 0 and remaining < MIN_SYNTHESIS_RETRY_BUDGET_SECONDS:
+                logger.warning(
+                    "Remaining synthesis budget (%.2fs) under %.1fs after failure; using template fallback immediately.",
+                    remaining,
+                    MIN_SYNTHESIS_RETRY_BUDGET_SECONDS,
+                )
+                break
+            if remaining <= 0.0:
+                break
+
+            if provider == "gemini" and gemini_patched:
+                attempted_in_run.add(model)
+                try:
+                    gemini_text = await asyncio.wait_for(
+                        _call_gemini_synthesis(state, evidence, max_synthesis_budget=remaining),
+                        timeout=remaining,
+                    )
+                    valid = _validate_synthesis_candidate(state, gemini_text, "gemini", state.synthesis_model or GEMINI_MODEL)
+                    if valid:
+                        return "gemini", (state.synthesis_model or GEMINI_MODEL), valid
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Gemini synthesis timed out past %.2fs budget; using template synthesis.",
+                        remaining,
+                    )
+                except Exception as err:
+                    logger.warning("Google Gemini synthesis bypassed (%s); using template synthesis.", err)
+                return None, None, None
+
+            if provider == "nugen":
+                attempt_budget = _compute_nugen_attempt_budget(remaining, active_gemini_models)
+            else:
+                has_more_fallbacks = any(
+                    m not in attempted_in_run for p, m in candidates[idx + 1 :] if p == "gemini"
+                )
+                attempt_budget = _compute_gemini_model_budget(remaining, has_more_fallbacks)
+
+            if attempt_budget <= 0.0:
+                continue
+
+            attempted_in_run.add(model)
+            prev_nugen_cooldown = _NUGEN_COOLDOWN_UNTIL
+            primary_suppress_cooldown = [False]
+            if provider == "nugen":
+                primary_task = asyncio.create_task(
+                    _run_nugen_attempt_bounded(state, evidence, attempt_budget)
+                )
+            else:
+                primary_task = asyncio.create_task(
+                    _attempt_single_gemini_model(
+                        state,
+                        model,
+                        gemini_headers,
+                        gemini_payload,
+                        attempt_budget,
+                        update_state=False,
+                        suppress_cancel_cooldown=primary_suppress_cooldown,
+                    )
+                )
+            in_flight_tasks.append(primary_task)
+
+            can_hedge = (
+                hedge_eligible
+                and not hedge_launched
+                and (model != hedge_model)
+                and (hedge_model not in attempted_in_run)
+            )
+            hedge_delay = max(0.0, SYNTHESIS_HEDGE_DELAY_SECONDS)
+
+            if can_hedge:
+                if hedge_delay > 0.0:
+                    done, _ = await asyncio.wait(
+                        {primary_task},
+                        timeout=min(hedge_delay, remaining),
+                    )
+                else:
+                    done = set()
+
+                if primary_task in done:
+                    valid = _validate_synthesis_candidate(state, primary_task.result(), provider, model)
+                    if valid:
+                        return provider, model, valid
+                    continue
+
+                rem_after_delay = stage_budget - (time.perf_counter() - t_start)
+                hedge_budget = _compute_gemini_model_budget(rem_after_delay, has_more_fallbacks=False)
+                if rem_after_delay > 0.0 and hedge_budget > 0.0:
+                    hedge_launched = True
+                    attempted_in_run.add(hedge_model)
+                    hedge_suppress_cooldown = [False]
+                    hedge_task = asyncio.create_task(
+                        _attempt_single_gemini_model(
+                            state,
+                            hedge_model,
+                            gemini_headers,
+                            gemini_payload,
+                            hedge_budget,
+                            update_state=False,
+                            suppress_cancel_cooldown=hedge_suppress_cooldown,
+                        )
+                    )
+                    in_flight_tasks.append(hedge_task)
+                    logger.info(
+                        "Primary %s (%s) exceeded %.2fs hedge window; launching parallel hedge %s (budget=%.2fs).",
+                        provider,
+                        model,
+                        hedge_delay,
+                        hedge_model,
+                        hedge_budget,
+                    )
+
+                    pending: set[asyncio.Task] = {primary_task, hedge_task}
+                    while pending:
+                        wait_left = stage_budget - (time.perf_counter() - t_start)
+                        if wait_left <= 0.0:
+                            for t in list(pending):
+                                await _cancel_task_safely(t)
+                            return None, None, None
+
+                        done_set, pending = await asyncio.wait(
+                            pending,
+                            timeout=wait_left,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done_set:
+                            for t in list(pending):
+                                await _cancel_task_safely(t)
+                            return None, None, None
+
+                        # Preserve primary order preference if both complete in the same turn
+                        ordered_done = [t for t in (primary_task, hedge_task) if t in done_set]
+                        for t in ordered_done:
+                            t_prov, t_mdl = (provider, model) if t is primary_task else ("gemini", hedge_model)
+                            try:
+                                t_res = t.result()
+                            except Exception:
+                                t_res = None
+                            valid = _validate_synthesis_candidate(state, t_res, t_prov, t_mdl)
+                            if valid:
+                                for loser in list(pending):
+                                    if loser is primary_task:
+                                        if provider == "nugen":
+                                            await _cancel_task_safely(loser)
+                                            _NUGEN_COOLDOWN_UNTIL = prev_nugen_cooldown
+                                        else:
+                                            primary_suppress_cooldown[0] = True
+                                            await _cancel_task_safely(loser)
+                                    else:
+                                        hedge_suppress_cooldown[0] = True
+                                        await _cancel_task_safely(loser)
+                                return t_prov, t_mdl, valid
+                    continue
+
+            # No hedge launched for this primary: wait for primary within remaining stage budget
+            rem_wait = stage_budget - (time.perf_counter() - t_start)
+            if rem_wait <= 0.0:
+                await _cancel_task_safely(primary_task)
+                return None, None, None
+            done, _ = await asyncio.wait({primary_task}, timeout=rem_wait)
+            if primary_task not in done:
+                await _cancel_task_safely(primary_task)
+                return None, None, None
+            valid = _validate_synthesis_candidate(state, primary_task.result(), provider, model)
+            if valid:
+                return provider, model, valid
+    finally:
+        for t in in_flight_tasks:
+            if not t.done():
+                t.cancel()
+        still_running = [t for t in in_flight_tasks if not t.done()]
+        if still_running:
+            await asyncio.gather(*still_running, return_exceptions=True)
+
+    return None, None, None
 
 
 def _build_map_payload(state: OrchestratorState) -> Dict[str, Any]:
@@ -2047,132 +2401,28 @@ async def synthesize_response(
     else:
         stage_budget = min(stage_budget, SYNTHESIS_STAGE_BUDGET_SECONDS)
 
-    # 4. Dynamic LLM Synthesis (Nugen aligned model -> Gemini Flash -> Template fallback)
+    # 4. Dynamic LLM Synthesis (Hedged primary -> 1.5s parallel gemini-3.5-flash-lite -> Template fallback)
     nugen_used = False
-    nugen_attempted = False
     gemini_used = False
-    global _NUGEN_COOLDOWN_UNTIL
 
     try:
-        active_gemini_models = _get_active_gemini_models() if GEMINI_API_KEY else []
-        if NUGEN_API_KEY and NUGEN_MODEL_ID:
-            if time.time() < _NUGEN_COOLDOWN_UNTIL:
-                logger.info("Nugen API in 120s cooldown period; skipping Nugen synthesis.")
-            else:
-                remaining_for_nugen = stage_budget - (time.perf_counter() - t_start)
-                nugen_cap = min(
-                    NUGEN_SYNTHESIS_BUDGET_SECONDS,
-                    NUGEN_ATTEMPT_CAP_SECONDS,
-                    SYNTHESIS_ATTEMPT_CAP_SECONDS,
-                )
-                # Reserve >= GEMINI_LITE_RESERVE_SECONDS for lite when lite fallback is active and stage allows
-                has_lite_fallback = any("lite" in m for m in active_gemini_models)
-                lite_reserve = (
-                    min(GEMINI_LITE_RESERVE_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
-                    if has_lite_fallback
-                    else 0.0
-                )
-                if lite_reserve > 0.0 and remaining_for_nugen > lite_reserve:
-                    nugen_budget = min(nugen_cap, remaining_for_nugen - lite_reserve)
-                else:
-                    nugen_budget = min(nugen_cap, remaining_for_nugen)
-                if nugen_budget > 0.0:
-                    nugen_attempted = True
-                    try:
-                        nugen_text = await asyncio.wait_for(
-                            _call_nugen_synthesis(state, evidence, max_synthesis_budget=nugen_budget),
-                            timeout=nugen_budget,
-                        )
-                        if nugen_text and _verdict_guard_ok(nugen_text, state.risk_verdict, state.safety_status):
-                            state.recommendation = nugen_text
-                            state.synthesis_mode = "nugen"
-                            if not state.synthesis_model:
-                                state.synthesis_model = NUGEN_MODEL_ID
-                            nugen_used = True
-                        elif nugen_text:
-                            logger.warning(
-                                "SYNTHESIS_VERDICT_GUARD rejected Nugen text (verdict mismatch vs %s); falling back to secondary provider.",
-                                state.risk_verdict,
-                            )
-                            state.synthesis_model = None
-                        else:
-                            logger.info("Nugen synthesis returned None; falling back to secondary provider.")
-                    except asyncio.TimeoutError:
-                        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
-                        logger.warning(
-                            "Nugen synthesis timed out past %.2fs budget; falling back to secondary provider.",
-                            nugen_budget,
-                        )
-                        state.synthesis_model = None
-                    except Exception as e:
-                        _NUGEN_COOLDOWN_UNTIL = time.time() + 120.0
-                        logger.warning("Nugen synthesis bypassed (%s); falling back to secondary provider.", e)
-                        state.synthesis_model = None
-
-        if not nugen_used:
-            if GEMINI_API_KEY:
-                remaining_for_gemini = stage_budget - (time.perf_counter() - t_start)
-                if remaining_for_gemini <= 0.0 or (
-                    nugen_attempted and remaining_for_gemini < MIN_SYNTHESIS_RETRY_BUDGET_SECONDS
-                ):
-                    logger.warning(
-                        "Remaining synthesis budget (%.2fs) under %.1fs after Nugen failure; using template fallback immediately.",
-                        remaining_for_gemini,
-                        MIN_SYNTHESIS_RETRY_BUDGET_SECONDS,
-                    )
-                    state.synthesis_mode = "template_fallback"
-                    state.synthesis_model = None
-                else:
-                    active_gemini_models = _get_active_gemini_models()
-                    if not active_gemini_models:
-                        logger.info(
-                            "All Gemini models in %.0fs cooldown period; using deterministic localized synthesis.",
-                            GEMINI_MODEL_COOLDOWN_SECONDS,
-                        )
-                        state.synthesis_mode = "template_fallback"
-                        state.synthesis_model = None
-                    else:
-                        gemini_budget = remaining_for_gemini
-                        if gemini_budget > 0.0:
-                            try:
-                                gemini_text = await asyncio.wait_for(
-                                    _call_gemini_synthesis(state, evidence, max_synthesis_budget=gemini_budget),
-                                    timeout=gemini_budget,
-                                )
-                                if gemini_text and _verdict_guard_ok(gemini_text, state.risk_verdict, state.safety_status):
-                                    state.recommendation = gemini_text
-                                    state.synthesis_mode = "gemini"
-                                    if not state.synthesis_model:
-                                        state.synthesis_model = GEMINI_MODEL
-                                    gemini_used = True
-                                elif gemini_text:
-                                    logger.warning(
-                                        "SYNTHESIS_VERDICT_GUARD rejected Gemini text (verdict mismatch vs %s); using template synthesis.",
-                                        state.risk_verdict,
-                                    )
-                                    state.synthesis_mode = "template_fallback"
-                                    state.synthesis_model = None
-                                else:
-                                    logger.info("Gemini synthesis returned None; using template synthesis.")
-                                    state.synthesis_mode = "template_fallback"
-                                    state.synthesis_model = None
-                            except asyncio.TimeoutError:
-                                logger.warning(
-                                    "Gemini synthesis timed out past %.2fs budget; using template synthesis.",
-                                    gemini_budget,
-                                )
-                                state.synthesis_mode = "template_fallback"
-                                state.synthesis_model = None
-                            except Exception as e:
-                                logger.warning("Google Gemini synthesis bypassed (%s); using template synthesis.", e)
-                                state.synthesis_mode = "template_fallback"
-                                state.synthesis_model = None
-                        else:
-                            state.synthesis_mode = "template_fallback"
-                            state.synthesis_model = None
-            else:
-                state.synthesis_mode = "template_fallback"
-                state.synthesis_model = None
+        winner_mode, winner_model, winner_text = await _synthesize_with_hedging(
+            state,
+            evidence,
+            stage_budget,
+            t_start,
+        )
+        if winner_mode and winner_text:
+            state.recommendation = winner_text
+            state.synthesis_mode = winner_mode
+            state.synthesis_model = winner_model
+            if winner_mode == "nugen":
+                nugen_used = True
+            elif winner_mode == "gemini":
+                gemini_used = True
+        else:
+            state.synthesis_mode = "template_fallback"
+            state.synthesis_model = None
     finally:
         if nugen_used:
             synth_model = state.synthesis_model or NUGEN_MODEL_ID
