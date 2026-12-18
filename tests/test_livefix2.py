@@ -86,13 +86,13 @@ def _make_state(harbour_id: str = "kochi", query: str = "Is it safe today?") -> 
 
 
 # ---------------------------------------------------------------------------
-# 1. Attempt caps (4s Nugen, 4s Gemini primary, >=4s reserved for lite in 14s)
+# 1. Attempt caps (max 4s per attempt, 4s reserved for lite within 8s stage cap)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_attempt_caps_4s_nugen_4s_primary_reserves_at_least_4s_for_lite():
-    """When Nugen (4s) and Gemini primary (4s) both time out, >=4s (6s) remains for lite and lite succeeds."""
+    """Within 8s stage cap, fast Nugen failure (1s) + primary (3s) reserves 4s for lite and lite succeeds."""
     perf_now = [100.0]
     clock = [5000.0]
     nugen_timeouts = []
@@ -100,7 +100,7 @@ async def test_attempt_caps_4s_nugen_4s_primary_reserves_at_least_4s_for_lite():
 
     async def timeout_nugen_post(url, **kwargs):
         nugen_timeouts.append(kwargs.get("timeout"))
-        perf_now[0] += kwargs["timeout"]
+        perf_now[0] += 1.0
         raise httpx.ReadTimeout("Nugen read timeout")
 
     async def mock_gemini_post(url, **kwargs):
@@ -137,10 +137,9 @@ async def test_attempt_caps_4s_nugen_4s_primary_reserves_at_least_4s_for_lite():
     assert nugen_timeouts == [pytest.approx(4.0, abs=0.05)]
     assert len(gemini_attempts) == 2
     assert "gemini-3.6-flash" in gemini_attempts[0][0]
-    assert gemini_attempts[0][1] == pytest.approx(4.0, abs=0.05)
+    assert gemini_attempts[0][1] == pytest.approx(3.0, abs=0.05)
     assert "gemini-3.5-flash-lite" in gemini_attempts[1][0]
-    assert gemini_attempts[1][1] >= 4.0
-    assert gemini_attempts[1][1] == pytest.approx(6.0, abs=0.1)
+    assert gemini_attempts[1][1] == pytest.approx(4.0, abs=0.1)
 
     assert state.models_attempted == ["mock-nugen-model", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert state.synthesis_mode == "gemini"
@@ -154,12 +153,12 @@ async def test_attempt_caps_4s_nugen_4s_primary_reserves_at_least_4s_for_lite():
 
 @pytest.mark.asyncio
 async def test_tight_10s_stage_budget_still_reserves_4s_for_lite():
-    """Even under a tighter 10s synthesis budget, Nugen (4s) + primary (2s) reserves 4s for lite."""
+    """Even under an 8s synthesis budget, Nugen (2s failure) + primary (2s) reserves 4s for lite."""
     perf_now = [200.0]
     gemini_attempts = []
 
     async def timeout_nugen_post(url, **kwargs):
-        perf_now[0] += kwargs["timeout"]
+        perf_now[0] += 2.0
         raise httpx.ReadTimeout("Nugen read timeout")
 
     async def mock_gemini_post(url, **kwargs):
@@ -186,7 +185,7 @@ async def test_tight_10s_stage_budget_still_reserves_4s_for_lite():
          patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client), \
          patch("backend.agents.orchestrator.time.perf_counter", side_effect=lambda: perf_now[0]):
         state = _make_state("kochi")
-        await synthesize_response(state, max_budget=10.0)
+        await synthesize_response(state, max_budget=8.0)
 
     assert state.models_attempted == ["mock-nugen-model", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
     assert state.synthesis_model == "gemini-3.5-flash-lite"

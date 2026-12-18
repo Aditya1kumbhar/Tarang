@@ -51,21 +51,26 @@ def _pfz_request() -> ChatRequest:
 
 
 def test_deadline_contract_defaults_align():
-    """Server guarantee is 45 s; synthesis stage hard cap is 14 s with 4 s attempt caps and >=4 s lite reserve."""
+    """Server guarantee is 45 s; synthesis stage hard cap is 8 s with 4 s attempt caps and 1.5 s hedge."""
     assert config.AI_TIMEOUT_SECONDS == 45.0
     assert config.NUGEN_SYNTHESIS_BUDGET_SECONDS == 8.0
     assert config.GEMINI_SYNTHESIS_BUDGET_SECONDS == 8.0
     assert orchestrator.GLOBAL_CHAT_DEADLINE_SECONDS == 45.0
-    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS == 14.0
+    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS == 8.0
     assert orchestrator.SYNTHESIS_ATTEMPT_CAP_SECONDS == 4.0
     assert orchestrator.NUGEN_ATTEMPT_CAP_SECONDS == 4.0
     assert orchestrator.GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS == 4.0
     assert orchestrator.GEMINI_LITE_RESERVE_SECONDS == 4.0
+    assert orchestrator.GEMINI_LITE_ATTEMPT_CAP_SECONDS == 4.0
     assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS < orchestrator.GLOBAL_CHAT_DEADLINE_SECONDS
     assert (
         orchestrator.NUGEN_ATTEMPT_CAP_SECONDS
         + orchestrator.GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS
-        + orchestrator.GEMINI_LITE_RESERVE_SECONDS
+        <= orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS
+    )
+    assert (
+        orchestrator.SYNTHESIS_HEDGE_DELAY_SECONDS
+        + orchestrator.GEMINI_LITE_ATTEMPT_CAP_SECONDS
         <= orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS
     )
 

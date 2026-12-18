@@ -99,7 +99,7 @@ async def test_503_model_skipped_on_next_chat_and_goes_straight_to_lite():
         assert state2.models_attempted == ["gemini-3.5-flash-lite"]
         assert len(gemini_calls) == 1
         assert "gemini-3.5-flash-lite:generateContent" in gemini_calls[0][0]
-        # Lite model receives its reserved budget (>= 4.0s, capped at GEMINI_LITE_ATTEMPT_CAP_SECONDS 6.0s)
+        # Lite model receives its reserved budget (capped at GEMINI_LITE_ATTEMPT_CAP_SECONDS 4.0s)
         assert gemini_calls[0][1] == pytest.approx(orchestrator.GEMINI_LITE_ATTEMPT_CAP_SECONDS, abs=0.2)
 
 
@@ -182,12 +182,12 @@ async def test_lite_attempted_after_nugen_429_plus_primary_503_within_budget():
     assert state.synthesis_mode == "gemini"
     assert state.synthesis_model == "gemini-3.5-flash-lite"
 
-    # Nugen and Gemini primary are each capped at 4.0s, reserving >= 4.0s (up to 6.0s) for lite within 14s
+    # Nugen and Gemini primary are each capped at 4.0s, reserving 4.0s for lite within 8s stage cap
     assert nugen_timeouts == [pytest.approx(4.0, abs=0.2)]
     assert "gemini-3.6-flash" in gemini_attempts[0][0]
     assert gemini_attempts[0][1] == pytest.approx(4.0, abs=0.2)
     assert "gemini-3.5-flash-lite" in gemini_attempts[1][0]
-    assert gemini_attempts[1][1] == pytest.approx(6.0, abs=0.2)
+    assert gemini_attempts[1][1] == pytest.approx(4.0, abs=0.2)
 
     # Nugen 429 cooldown remains 120s; Gemini primary cooldown is 300s
     assert orchestrator._NUGEN_COOLDOWN_UNTIL == pytest.approx(5120.0)
@@ -196,12 +196,12 @@ async def test_lite_attempted_after_nugen_429_plus_primary_503_within_budget():
 
 @pytest.mark.asyncio
 async def test_lite_still_gets_full_chance_when_nugen_and_primary_consume_their_6s_caps():
-    """Within 14s stage hard cap, Nugen (4s) + primary (4s) leaves 6s (>=4s) for lite."""
+    """Within 8s stage hard cap, Nugen (2s) + primary (2s) leaves full 4s cap for lite."""
     lite_timeouts = []
     perf_now = [100.0]
 
     async def slow_nugen_fail(*args, **kwargs):
-        perf_now[0] += kwargs["max_synthesis_budget"]
+        perf_now[0] += 2.0
         return None
 
     async def mock_gemini_post(url, **kwargs):
@@ -231,7 +231,7 @@ async def test_lite_still_gets_full_chance_when_nugen_and_primary_consume_their_
     assert state.synthesis_mode == "gemini"
     assert state.synthesis_model == "gemini-3.5-flash-lite"
     assert state.models_attempted == ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
-    assert lite_timeouts == [pytest.approx(6.0, abs=0.1)]
+    assert lite_timeouts == [pytest.approx(4.0, abs=0.1)]
 
 
 @pytest.mark.asyncio

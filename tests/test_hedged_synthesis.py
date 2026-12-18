@@ -3,12 +3,12 @@ Hedged synthesis tests (1.5s hedge delay -> parallel gemini-3.5-flash-lite).
 
 All providers are mocked (no network calls, no real API keys, no auth env deps).
 Verifies:
-1. Default hedge constants (1.5s hedge delay, gemini-3.5-flash-lite hedge model, 14s stage hard cap).
+1. Default hedge constants (1.5s hedge delay, gemini-3.5-flash-lite hedge model, 8s stage hard cap, max 4s per attempt).
 2. Slow primary (Nugen or gemini-3.6-flash) triggers hedge after delay; fast lite wins and cancels losers.
 3. Fast primary inside hedge window wins without starting hedge (no extra quota burn, order preference kept).
 4. Guard-invalid hedged answer is rejected without cancelling slow primary; valid primary wins.
 5. Cooldowns respected for Nugen, Gemini primary, and Gemini hedge model (cooled providers skipped).
-6. Stage hard cap (14s) and deterministic template_fallback behavior preserved when all fail/hang.
+6. Stage hard cap (8s) and deterministic template_fallback behavior preserved when all fail/hang.
 """
 
 import asyncio
@@ -67,13 +67,17 @@ def _reset_cooldowns():
     orchestrator._GEMINI_MODEL_COOLDOWNS.clear()
 
 
-def test_hedged_synthesis_defaults_and_14s_hard_cap():
-    """Verify 1.5s hedge delay, gemini-3.5-flash-lite hedge model, and 14s stage hard cap."""
+def test_hedged_synthesis_defaults_and_8s_hard_cap():
+    """Verify 1.5s hedge delay, gemini-3.5-flash-lite hedge model, 4s attempt caps, and 8s stage hard cap."""
     assert config.SYNTHESIS_HEDGE_DELAY_SECONDS == 1.5
     assert config.GEMINI_HEDGE_MODEL == "gemini-3.5-flash-lite"
     assert orchestrator.SYNTHESIS_HEDGE_DELAY_SECONDS == 1.5
     assert orchestrator.GEMINI_HEDGE_MODEL == "gemini-3.5-flash-lite"
-    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS == 14.0
+    assert orchestrator.SYNTHESIS_STAGE_BUDGET_SECONDS == 8.0
+    assert orchestrator.SYNTHESIS_ATTEMPT_CAP_SECONDS == 4.0
+    assert orchestrator.NUGEN_ATTEMPT_CAP_SECONDS == 4.0
+    assert orchestrator.GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS == 4.0
+    assert orchestrator.GEMINI_LITE_ATTEMPT_CAP_SECONDS == 4.0
 
 
 @pytest.mark.asyncio
@@ -408,5 +412,62 @@ async def test_all_hedged_providers_hang_or_invalid_falls_back_to_template_withi
     assert "Rameswaram" in state.recommendation
     assert "mock-nugen-model" in state.models_attempted
     assert "gemini-3.5-flash-lite" in state.models_attempted
+    synth_trace = next(t for t in state.agent_traces if t.agent_name == "SynthesisExplainabilityAgent")
+    assert synth_trace.input_payload["model"] == "deterministic_engine"
+
+
+@pytest.mark.asyncio
+async def test_worst_case_all_providers_slow_completes_within_8_2s_template():
+    """With default 8s stage cap, 4s attempt caps, and 1.5s hedge delay, all-slow providers template in <=8.2s."""
+    nugen_timeouts = []
+    gemini_calls = []
+    cancelled_count = 0
+
+    async def slow_post(*args, **kwargs):
+        nonlocal cancelled_count
+        try:
+            await asyncio.sleep(12.0)
+        except asyncio.CancelledError:
+            cancelled_count += 1
+            raise
+        return _mock_response(200)
+
+    async def slow_nugen_post(url, **kwargs):
+        nugen_timeouts.append(kwargs.get("timeout"))
+        return await slow_post(url, **kwargs)
+
+    async def slow_gemini_post(url, **kwargs):
+        gemini_calls.append((url, kwargs.get("timeout")))
+        return await slow_post(url, **kwargs)
+
+    nugen_client = AsyncMock()
+    nugen_client.post = AsyncMock(side_effect=slow_nugen_post)
+    gemini_client = AsyncMock()
+    gemini_client.post = AsyncMock(side_effect=slow_gemini_post)
+
+    with patch("backend.agents.orchestrator.NUGEN_API_KEY", "mock-nugen-key"), \
+         patch("backend.agents.orchestrator.NUGEN_MODEL_ID", "mock-nugen-model"), \
+         patch("backend.agents.orchestrator.GEMINI_API_KEY", "mock-gemini-key"), \
+         patch("backend.agents.orchestrator.GEMINI_MODEL", "gemini-3.6-flash"), \
+         patch("backend.agents.orchestrator._get_nugen_client", return_value=nugen_client), \
+         patch("backend.agents.orchestrator._get_gemini_client", return_value=gemini_client):
+        t0 = time.perf_counter()
+        state = _make_state("rameswaram")
+        await orchestrator.synthesize_response(state)
+        elapsed = time.perf_counter() - t0
+
+    assert elapsed <= 8.2, f"Expected worst-case template fallback <=8.2s, took {elapsed:.2f}s"
+    assert state.synthesis_mode == "template_fallback"
+    assert state.synthesis_model is None
+    assert "Rameswaram" in state.recommendation
+    # Nugen (4s cap) + hedged lite at 1.5s (4s cap); no sequential 3rd attempt (gemini-3.6-flash) after hedge timeout
+    assert nugen_timeouts == [pytest.approx(4.0, abs=0.05)]
+    assert len(gemini_calls) == 1
+    assert "gemini-3.5-flash-lite" in gemini_calls[0][0]
+    assert gemini_calls[0][1] <= 4.0
+    assert state.models_attempted == ["mock-nugen-model", "gemini-3.5-flash-lite"]
+    assert cancelled_count == 2
+    assert orchestrator._NUGEN_COOLDOWN_UNTIL > time.time()
+    assert "gemini-3.5-flash-lite" in orchestrator._GEMINI_MODEL_COOLDOWNS
     synth_trace = next(t for t in state.agent_traces if t.agent_name == "SynthesisExplainabilityAgent")
     assert synth_trace.input_payload["model"] == "deterministic_engine"

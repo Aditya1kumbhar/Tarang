@@ -72,14 +72,14 @@ logger = logging.getLogger(__name__)
 # the same default; the frontend waits 75 s). The synthesis gate below spends
 # only the time remaining under this deadline, minus an assembly margin.
 GLOBAL_CHAT_DEADLINE_SECONDS = AI_TIMEOUT_SECONDS
-SYNTHESIS_STAGE_BUDGET_SECONDS = 14.0
+SYNTHESIS_STAGE_BUDGET_SECONDS = 8.0
 RESPONSE_ASSEMBLY_MARGIN_SECONDS = 2.0
 GEMINI_MODEL_COOLDOWN_SECONDS = 300.0
 SYNTHESIS_ATTEMPT_CAP_SECONDS = 4.0
 NUGEN_ATTEMPT_CAP_SECONDS = 4.0
 GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS = 4.0
 GEMINI_LITE_RESERVE_SECONDS = 4.0
-GEMINI_LITE_ATTEMPT_CAP_SECONDS = 6.0
+GEMINI_LITE_ATTEMPT_CAP_SECONDS = 4.0
 MIN_SYNTHESIS_RETRY_BUDGET_SECONDS = 2.0
 
 _SYNTHESIS_BUDGET_VAR: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
@@ -1498,15 +1498,11 @@ def _compute_gemini_model_budget(
     time_remaining: float,
     has_more_fallbacks: bool,
 ) -> float:
-    """Compute per-model Gemini timeout, reserving >=4s for lite when fallbacks remain."""
+    """Compute per-model Gemini timeout (max 4s), reserving 4s for lite when fallbacks remain."""
     effective_cap = min(GEMINI_SYNTHESIS_BUDGET_SECONDS, SYNTHESIS_ATTEMPT_CAP_SECONDS)
     primary_cap = min(effective_cap, GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS)
     lite_reserve = min(GEMINI_LITE_RESERVE_SECONDS, effective_cap)
-    lite_cap = (
-        effective_cap
-        if SYNTHESIS_ATTEMPT_CAP_SECONDS < 4.0
-        else min(GEMINI_SYNTHESIS_BUDGET_SECONDS, GEMINI_LITE_ATTEMPT_CAP_SECONDS)
-    )
+    lite_cap = min(effective_cap, GEMINI_LITE_ATTEMPT_CAP_SECONDS)
     if has_more_fallbacks:
         if time_remaining > lite_reserve and (time_remaining - lite_reserve) >= MIN_SYNTHESIS_RETRY_BUDGET_SECONDS:
             return min(primary_cap, time_remaining - lite_reserve)
@@ -1523,6 +1519,7 @@ async def _attempt_single_gemini_model(
     *,
     update_state: bool = True,
     suppress_cancel_cooldown: Optional[List[bool]] = None,
+    timed_out_flag: Optional[List[bool]] = None,
 ) -> Optional[str]:
     """Execute one bounded Gemini model attempt with cooldown management."""
     client = _get_gemini_client()
@@ -1546,6 +1543,8 @@ async def _attempt_single_gemini_model(
             per_model_timeout,
             GEMINI_MODEL_COOLDOWN_SECONDS,
         )
+        if timed_out_flag is not None:
+            timed_out_flag[0] = True
         _GEMINI_MODEL_COOLDOWNS[model] = time.time() + GEMINI_MODEL_COOLDOWN_SECONDS
         return None
     except asyncio.CancelledError:
@@ -1756,10 +1755,11 @@ async def _synthesize_with_hedging(
 
             if provider == "gemini" and gemini_patched:
                 attempted_in_run.add(model)
+                gemini_patch_budget = min(remaining, GEMINI_SYNTHESIS_BUDGET_SECONDS)
                 try:
                     gemini_text = await asyncio.wait_for(
-                        _call_gemini_synthesis(state, evidence, max_synthesis_budget=remaining),
-                        timeout=remaining,
+                        _call_gemini_synthesis(state, evidence, max_synthesis_budget=gemini_patch_budget),
+                        timeout=gemini_patch_budget,
                     )
                     valid = _validate_synthesis_candidate(state, gemini_text, "gemini", state.synthesis_model or GEMINI_MODEL)
                     if valid:
@@ -1767,7 +1767,7 @@ async def _synthesize_with_hedging(
                 except asyncio.TimeoutError:
                     logger.warning(
                         "Gemini synthesis timed out past %.2fs budget; using template synthesis.",
-                        remaining,
+                        gemini_patch_budget,
                     )
                 except Exception as err:
                     logger.warning("Google Gemini synthesis bypassed (%s); using template synthesis.", err)
@@ -1823,7 +1823,11 @@ async def _synthesize_with_hedging(
                     done = set()
 
                 if primary_task in done:
-                    valid = _validate_synthesis_candidate(state, primary_task.result(), provider, model)
+                    try:
+                        primary_res = primary_task.result()
+                    except Exception:
+                        primary_res = None
+                    valid = _validate_synthesis_candidate(state, primary_res, provider, model)
                     if valid:
                         return provider, model, valid
                     continue
@@ -1834,6 +1838,7 @@ async def _synthesize_with_hedging(
                     hedge_launched = True
                     attempted_in_run.add(hedge_model)
                     hedge_suppress_cooldown = [False]
+                    hedge_timed_out = [False]
                     hedge_task = asyncio.create_task(
                         _attempt_single_gemini_model(
                             state,
@@ -1843,6 +1848,7 @@ async def _synthesize_with_hedging(
                             hedge_budget,
                             update_state=False,
                             suppress_cancel_cooldown=hedge_suppress_cooldown,
+                            timed_out_flag=hedge_timed_out,
                         )
                     )
                     in_flight_tasks.append(hedge_task)
@@ -1895,6 +1901,22 @@ async def _synthesize_with_hedging(
                                         hedge_suppress_cooldown[0] = True
                                         await _cancel_task_safely(loser)
                                 return t_prov, t_mdl, valid
+
+                    if hedge_timed_out[0]:
+                        rem_after_hedge = stage_budget - (time.perf_counter() - t_start)
+                        next_attempt_cap = min(
+                            GEMINI_SYNTHESIS_BUDGET_SECONDS,
+                            SYNTHESIS_ATTEMPT_CAP_SECONDS,
+                            GEMINI_PRIMARY_ATTEMPT_CAP_SECONDS,
+                        )
+                        if rem_after_hedge < next_attempt_cap:
+                            logger.warning(
+                                "Hedge %s timed out with %.2fs remaining (< %.2fs attempt cap); skipping sequential third attempt and using template fallback.",
+                                hedge_model,
+                                rem_after_hedge,
+                                next_attempt_cap,
+                            )
+                            return None, None, None
                     continue
 
             # No hedge launched for this primary: wait for primary within remaining stage budget
@@ -1906,7 +1928,11 @@ async def _synthesize_with_hedging(
             if primary_task not in done:
                 await _cancel_task_safely(primary_task)
                 return None, None, None
-            valid = _validate_synthesis_candidate(state, primary_task.result(), provider, model)
+            try:
+                primary_res = primary_task.result()
+            except Exception:
+                primary_res = None
+            valid = _validate_synthesis_candidate(state, primary_res, provider, model)
             if valid:
                 return provider, model, valid
     finally:
