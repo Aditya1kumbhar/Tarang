@@ -95,6 +95,7 @@ async def test_warm_harbour_fetches_weather_once_per_harbour(monkeypatch):
     from backend.tools import weather_marine_tool
 
     weather_marine_tool._WEATHER_CACHE.clear()
+    weather_marine_tool._FORECAST_COOLDOWN_UNTIL = 0.0
     harbour = load_harbours_dict()["paradip"]
     cache = MarineDataCache()
 

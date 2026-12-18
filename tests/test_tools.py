@@ -546,6 +546,7 @@ async def test_weather_hour_selector_current_and_tomorrow_morning(monkeypatch):
     """
     from backend.tools import weather_marine_tool
     from backend.tools.weather_marine_tool import fetch_live_marine_and_weather
+    weather_marine_tool._FORECAST_COOLDOWN_UNTIL = 0.0
 
     base_dt = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     times = [(base_dt + timedelta(hours=i)).strftime("%Y-%m-%dT%H:00") for i in range(48)]
